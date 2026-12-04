@@ -106,6 +106,21 @@ acrynite restore run  --backup-id <id> --target-time <T> --target docker \
 
 Then fill in the **Tester report** in [TESTING.md](TESTING.md#tester-report).
 
+## Going further: recovery scenarios
+
+The walkthrough proves the happy path. To prove Acrynite behaves correctly when things go
+wrong — missing or corrupt WAL, an unavailable S3 backend, an interrupted backup or restore,
+recovery to several points in time — work through the **Recovery scenarios** in
+[TESTING.md](TESTING.md#recovery-scenarios). Two helper scripts drive the faults (both touch
+the lab only, never the source):
+
+```sh
+./scripts/break-things.sh          # data-change faults: drop, truncate, delete, update, insert, changes
+./scripts/fault.sh                 # storage/process faults: missing/corrupt WAL, S3 down, killed backup/restore
+```
+
+Run either with no argument to list its modes.
+
 ## lab.sh reference
 
 | Command | Does |

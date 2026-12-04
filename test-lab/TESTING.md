@@ -76,27 +76,180 @@ preflight checks. A permission error the preflight missed is a bug worth reporti
 - Nothing listens on `0.0.0.0`: every published port binds to `127.0.0.1`.
 - Host ports come from `.env` (`PG_HOST_PORT`, `MINIO_CONSOLE_PORT`, `RECOVERY_PORT`).
 
-## Edge cases to try on purpose
+## Recovery scenarios
 
-Each makes a good tester report.
+The baseline walkthrough proves the happy path. These scenarios prove Acrynite behaves
+**correctly when something goes wrong** — the situations a real recovery actually meets.
+Each one makes a good tester report: note what you ran, what happened, and whether the
+message was clear enough to act on.
 
-- **T earlier than the end of the base backup** — `restore plan`/`run` should refuse or warn
-  clearly (the code rejects a target that predates the selected base backup).
-- **T in the future, or after the last archived WAL** — `restore run` should stop at the
-  latest point and say so. `--target-time` in the future is rejected outright; a target past
-  the last archived WAL produces a clear "WAL archive ends before the requested target"
-  message with the last committed time.
-- **Archiving broken on purpose** — `docker compose stop localstack` for a minute:
-  `wal status` should show a failed count, and archiving should catch up once it is back.
-- **Writer running through `restart-db`** — no gaps in `seq` once it recovers.
-- **A second restore while `acrynite-lab-recovery` already exists** — the error should name
-  the clash and how to fix it.
+Two helper scripts drive the faults (both act on the lab only — never the source database):
+
+| Script | Faults it injects |
+| --- | --- |
+| `./scripts/break-things.sh <mode>` | Data changes: `drop`, `truncate`, `delete`, `update`, `insert`, `changes` |
+| `./scripts/fault.sh <subcommand>` | Storage / process faults: missing WAL, corrupt WAL, S3 down, killed backup/restore |
+
+Run `./scripts/fault.sh` or `./scripts/break-things.sh` with no argument to see every mode.
+
+Unless a scenario says otherwise, start from a lab that has been through the walkthrough once
+(a physical backup taken and WAL archiving confirmed). `./lab.sh reset` returns to a clean
+slate between scenarios. Commands are marked **(A)** for the toolbox shell (`acrynite …`) and
+**(B)** for the host (`./lab.sh …`, `./scripts/…`), matching the two-terminal walkthrough.
+
+### P0 · WAL continuity — missing, delayed, interrupted segments
+
+**Validates:** recovery refuses to pretend a broken WAL chain is complete.
+
+- **Missing tail** (B): `./scripts/fault.sh wal-remove-latest 2` deletes the two newest
+  segments, then restore to a `T` after them.
+  **Expect:** if the archive no longer reaches past the base backup, `restore run` fails up
+  front — *"archived WAL ends at … before the base backup starts … the requested
+  --target-time cannot be reached"*. If it still reaches the base backup but not `T`, the
+  recovery container exits during startup and Acrynite prints the *"WAL archive ends before
+  the requested --target-time"* hint with the last committed time.
+- **Interrupted / delayed** (B): `./scripts/fault.sh s3-flap 60` takes S3 away for a minute
+  while the writer keeps committing.
+  **Expect (A):** `acrynite wal status lab` shows a failed count during the outage, then the
+  archiver catches up once S3 returns — no permanent gap.
+
+See also **Incomplete WAL upload** (a gap in the middle) below.
+
+### P0 · Interrupted backup
+
+**Validates:** a backup that dies halfway is never offered as a usable recovery point.
+
+- (A) Start `acrynite backup run --database lab --type physical --storage s3`.
+- (B) While it runs, `./scripts/fault.sh kill-backup` (SIGKILLs it in the toolbox).
+
+**Expect:** the killed run leaves no completed backup — `acrynite backup list` and
+`acrynite recovery-points list` (A) do not show it, and `restore plan --latest` ignores it.
+Any partial objects in S3 are not a selectable backup. Re-running `backup run` succeeds.
+
+### P0 · Incomplete WAL upload
+
+**Validates:** recovery when some WAL segments never reached storage.
+
+- (B) `./scripts/fault.sh wal-list` to see what is archived, then
+  `./scripts/fault.sh wal-remove-middle` to delete one segment between the first and last.
+- (A) Restore to a `T` after the gap.
+
+**Expect:** replay stops at the missing segment. Because `restore run`'s coverage check only
+compares the *latest* archived segment to the base backup, it does **not** catch a mid-archive
+gap (see Known limitations); PostgreSQL stops there instead and the recovery container exits
+with *"requested WAL segment … has already been removed"*. A target **before** the gap still
+recovers cleanly. Report whether the failure message made the gap obvious.
+
+### P0 · Recovery to different timestamps
+
+**Validates:** correct recovery to a point *before* and *after* a change — PITR actually
+lands on the requested instant, not just "the latest".
+
+- (B) `./scripts/checkpoint.sh t1` (before any change).
+- (B) `./scripts/break-things.sh insert` (adds customer 9999), wait ~30s,
+  `./scripts/checkpoint.sh t2` (after).
+- (B) `./scripts/break-things.sh drop` to make `T2` reachable (forces the covering WAL to
+  archive), then restore and verify **each** target in turn:
+
+  ```sh
+  # restore to t1, then (B):
+  ./scripts/verify-restore.sh "$(cat work/checkpoint.t1)"   # customer 9999 absent, customers=100
+  # restore to t2 (new container or reset first), then (B):
+  ./scripts/verify-restore.sh "$(cat work/checkpoint.t2)"   # customer 9999 present
+  ```
+
+**Expect:** the `t1` recovery has 100 customers and no 9999; the `t2` recovery includes 9999.
+Check #2 (`max(seq)` cut-off) passes for each saved time.
+
+### P0 · Multiple database changes
+
+**Validates:** INSERT, UPDATE, DELETE and DROP are all replayed and all recoverable.
+
+- (B) `./scripts/checkpoint.sh` (capture `T` before the changes).
+- (B) `./scripts/break-things.sh changes` — runs INSERT + UPDATE + DELETE + DROP on
+  `customers`, then archives the covering WAL.
+- (A) Restore to `T`; (B) `./scripts/verify-restore.sh`.
+
+**Expect:** recovery to `T` restores `customers` to its original 100 rows (check #1), proving
+every change type before `T` replayed and the post-`T` DROP was correctly *not* applied.
+
+### P1 · Timeline recovery
+
+**Validates:** recovery still works across a PostgreSQL timeline change.
+
+Every completed PITR promotes, so the recovered cluster is already on timeline 2. Acrynite
+compares segments by log/segment number and ignores the timeline prefix, so a second restore
+to a different `T` from the **same** base backup and archive succeeds regardless of the
+timeline bump from the first.
+
+- Run **Recovery to different timestamps** above, doing the `t2` restore into a *fresh*
+  recovery (reset the container) after the `t1` restore has promoted.
+
+**Expect:** the second restore reaches its target normally. **Note:** the recovery container
+runs with `archive_mode = off`, so it never pushes its new-timeline WAL back to S3 — a full
+"archive the new timeline, then recover across it" flow is out of scope for this lab.
+
+### P1 · Database restart during backup
+
+**Validates:** a base backup stays consistent (or fails cleanly) when PostgreSQL restarts
+under it.
+
+- (A) Start `acrynite backup run --database lab --type physical --storage s3`.
+- (B) While it runs, `./lab.sh restart-db`.
+
+**Expect:** the in-flight `pg_basebackup` fails with a clear connection/replication error and
+no partial backup is registered; the source database comes back healthy; a fresh `backup run`
+afterwards succeeds. The writer's `seq` has **no gaps** once it reconnects.
+
+### P1 · Corrupted WAL segment
+
+**Validates:** corruption is detected and recovery fails safely rather than silently
+producing wrong data.
+
+- (B) `./scripts/fault.sh wal-corrupt` (overwrites part of a middle archived segment).
+- (A) Restore to a `T` beyond that segment.
+
+**Expect:** PostgreSQL reads the segment but hits a bad CRC — the recovery container exits
+with *"invalid record length"* / *"incorrect resource manager data checksum"*. Recovery must
+**fail**, not promote a half-replayed cluster. (B) `./scripts/verify-restore.sh` check #4
+confirms the source was never touched.
+
+### P1 · Storage interruption
+
+**Validates:** S3 becoming unavailable during a backup or a WAL push is handled, not
+swallowed.
+
+- **During WAL archiving** (B): `./scripts/fault.sh s3-flap 60`.
+  **Expect (A):** `wal status lab` shows failures during the outage, then catches up.
+- **During a backup** (A): start `backup run`; (B) `./scripts/fault.sh s3-stop` mid-upload,
+  then `./scripts/fault.sh s3-start`.
+  **Expect:** the backup fails with a clear S3 error and is not registered; the next
+  `backup run` after S3 returns succeeds.
+
+### P1 · Restore interruption
+
+**Validates:** a restore that dies partway leaves a recoverable state, and re-running works.
+
+- (A) Start `acrynite restore run … --target docker --container-name acrynite-lab-recovery …`.
+- (B) While it runs, `./scripts/fault.sh kill-restore`.
+- (A) Run the **same** `restore run` again.
+
+**Expect:** the re-run removes its own stale (Acrynite-labelled) recovery container
+automatically and completes — a partial first attempt does not block the retry. A recovery
+container that Acrynite did **not** create is refused with *"container … exists and was not
+created by Acrynite; remove it or use --container-name"* (try it: `docker run -d --name
+acrynite-lab-recovery postgres:17` then restore). The source database is untouched throughout.
 
 ## Known limitations (verified against the code)
 
 - **`restore plan` does not yet check WAL coverage** for the requested T — it only checks
   that a WAL destination exists. `break-things.sh` therefore forces a WAL segment switch and
   waits for it to archive, guaranteeing the WAL covering T is in S3 before you restore.
+- **WAL-gap detection is tail-only.** `restore run`'s coverage check compares the *latest*
+  archived segment against the base backup's start; it does not detect a segment missing from
+  the *middle* of the chain (the `wal-remove-middle` / incomplete-upload scenario). Such a gap
+  surfaces only at replay, when PostgreSQL stops at the missing segment. Detecting mid-archive
+  gaps before starting recovery would be a worthwhile improvement to report.
 - **No `--recovery-dir` flag** — `restore run` uses `os.MkdirTemp("", …)`, so the lab relies
   on `TMPDIR` pointing inside `LAB_WORK`.
 - **Direct WAL mode only** on the public `wal enable`. Stream mode exists in the codebase but
@@ -126,8 +279,17 @@ Copy this into a lab issue after a run.
 - ./lab.sh up:               ____  (target: a few minutes)
 - full walkthrough:          ____  (target: ~20 minutes)
 
-### Edge cases tried
--
+### Recovery scenarios run (PASS / FAIL / not run — note the behaviour)
+- P0 WAL continuity (missing/delayed segments):
+- P0 Interrupted backup:
+- P0 Incomplete WAL upload (mid-archive gap):
+- P0 Recovery to different timestamps (t1 / t2):
+- P0 Multiple database changes:
+- P1 Timeline recovery:
+- P1 Database restart during backup:
+- P1 Corrupted WAL segment:
+- P1 Storage interruption:
+- P1 Restore interruption:
 
 ### Notes / unexpected behaviour / suspected bugs
 -
