@@ -122,9 +122,17 @@ See also **Incomplete WAL upload** (a gap in the middle) below.
 - (A) Start `acrynite backup run --database lab --type physical --storage s3`.
 - (B) While it runs, `./scripts/fault.sh kill-backup` (SIGKILLs it in the toolbox).
 
-**Expect:** the killed run leaves no completed backup — `acrynite backup list` and
-`acrynite recovery-points list` (A) do not show it, and `restore plan --latest` ignores it.
-Any partial objects in S3 are not a selectable backup. Re-running `backup run` succeeds.
+**Expect:** the killed run never becomes a usable recovery point. `acrynite recovery-points
+list` (A), `restore plan --latest` and `restore run` ignore it — they only consider
+`completed` backups — and any partial objects left in S3 are not a selectable backup.
+Re-running `backup run` succeeds.
+
+**But note:** a SIGKILL cannot be caught, so the catalog keeps the interrupted run as a
+`running` entry; `acrynite backup list` (A), which prints every status, therefore still shows
+it — as `running`, never `completed`. That lingering `running` row is itself a finding worth
+reporting: Acrynite records the manifest *before* `pg_basebackup` starts and does not yet reap
+or fail orphaned `running` manifests (see Known limitations). To confirm it is not restorable,
+check that `recovery-points list` omits it and `restore plan --latest` skips it.
 
 ### P0 · Incomplete WAL upload
 
@@ -155,10 +163,11 @@ lands on the requested instant, not just "the latest".
   # restore to t1, then (B):
   ./scripts/verify-restore.sh "$(cat work/checkpoint.t1)"   # customer 9999 absent, customers=100
   # restore to t2 (new container or reset first), then (B):
-  ./scripts/verify-restore.sh "$(cat work/checkpoint.t2)"   # customer 9999 present
+  EXPECT_CUSTOMERS=101 ./scripts/verify-restore.sh "$(cat work/checkpoint.t2)"   # customer 9999 present (101 rows)
   ```
 
-**Expect:** the `t1` recovery has 100 customers and no 9999; the `t2` recovery includes 9999.
+**Expect:** the `t1` recovery has 100 customers and no 9999; the `t2` recovery includes 9999
+(101 rows — pass `EXPECT_CUSTOMERS=101` so check #1 expects the post-INSERT count).
 Check #2 (`max(seq)` cut-off) passes for each saved time.
 
 ### P0 · Multiple database changes
@@ -240,6 +249,81 @@ container that Acrynite did **not** create is refused with *"container … exist
 created by Acrynite; remove it or use --container-name"* (try it: `docker run -d --name
 acrynite-lab-recovery postgres:17` then restore). The source database is untouched throughout.
 
+## Automated scenario runner
+
+The recovery scenarios above can also be run **non-interactively**. Each automated scenario
+brings up a fresh, isolated lab (reset + rebuild), applies a baseline, injects one fault,
+verifies the result, and records PASS / FAIL / SKIP with per-check detail.
+
+### Commands
+
+| Command | Does |
+| --- | --- |
+| `./scripts/setup.sh [backup\|wal\|none]` | Fresh lab with a baseline (default: + one base backup), for manual work |
+| `./scripts/run-scenario.sh <name> [--keep]` | Run one scenario in its own fresh lab; `--keep` leaves the recovery container up |
+| `./scripts/run-all.sh [names…]` | Run the suite (or named scenarios); `RUN_LARGE=1` adds `large-database` |
+| `./scripts/generate-report.sh <run-dir>` | (Re)build `summary.md` / `summary.json` from a run's results |
+| `./scripts/cleanup.sh [reset\|destroy]` | Tear the lab down between runs |
+
+Scenarios live in [scenarios/](scenarios/), one directory each; the catalog, expected result
+for every scenario, and the guide to writing new ones are in
+[scenarios/README.md](scenarios/README.md).
+
+### What each scenario maps to
+
+The automated scenarios cover the manual recovery scenarios above:
+
+| Automated scenario | Manual scenario(s) it automates |
+| --- | --- |
+| `basic-pitr` | the baseline walkthrough (happy-path PITR) |
+| `dropped-table` | P3 Accidental data deletion |
+| `interrupted-backup` | P0 Interrupted backup |
+| `missing-wal` | P0 WAL continuity — missing tail |
+| `wal-gap` | P0 Incomplete WAL upload (mid-archive gap) |
+| `corrupted-wal` | P1 Corrupted WAL segment |
+| `wal-interruption` | P0/P1 WAL continuity / Storage interruption (during archiving) |
+| `s3-outage` | P1 Storage interruption (during a backup) |
+| `restore-interruption` | P1 Restore interruption |
+| `timeline-recovery` | P0 Recovery to different timestamps + P1 Timeline recovery |
+| `large-database` | P3 Large database recovery |
+
+Not yet automated (still run from the steps above): P1 Database restart during backup, and
+P0 Multiple database changes (the `break-things.sh changes` mode). Both make good additions.
+
+### Report format
+
+A run writes to `reports/run-<timestamp>/`:
+- `summary.md` — a table of every scenario with its result, per-scenario check counts, and
+  duration (see the illustrative [reports/sample/summary.md](reports/sample/summary.md)).
+- `results.ndjson` / `summary.json` — one machine-readable object per scenario: status,
+  started-at, duration, backup id, target time, archived/removed WAL counts, each check with
+  its detail, any scenario metrics (e.g. backup/restore seconds, DB size), and the log path.
+- `logs/<scenario>.log` plus `<scenario>.postgres.log` and `<scenario>.recovery.log` for
+  diagnostics. (`*.log` is git-ignored.)
+
+`SKIP` means a precondition was not met (an environment problem, not a test failure) and does
+not fail the run; `run-all.sh` exits non-zero only if a scenario `FAIL`ed.
+
+### Local vs external infrastructure
+
+Everything runs **locally with only Docker** — PostgreSQL and the S3 backend (LocalStack) are
+both containers, so no scenario needs a real cloud account. The lab controls S3 by starting
+and stopping the LocalStack container; because LocalStack keeps S3 in memory, a stop/start
+recreates an empty bucket (the init hook re-creates it), which the `wal-interruption` and
+`s3-outage` scenarios account for. The only external requirement is a working Docker Engine.
+
+The kill-based scenarios (`interrupted-backup`, `s3-outage`, `restore-interruption`) are
+timing-sensitive on the tiny lab database and may report WARN if a step finishes before the
+fault lands; the retry/invariant they ultimately assert still holds. Seed more data
+([fixtures/large-seed.sql](fixtures/large-seed.sql)) to widen the window.
+
+### CI
+
+A manual GitHub Actions workflow, [.github/workflows/test-lab.yml](../.github/workflows/test-lab.yml),
+builds a Linux binary, brings up the lab, and runs a fast scenario subset on
+`workflow_dispatch`. It is kept off the per-push path because the full Dockerised suite is
+heavy; enable more scenarios via the workflow input once it is stable in your environment.
+
 ## Known limitations (verified against the code)
 
 - **`restore plan` does not yet check WAL coverage** for the requested T — it only checks
@@ -255,6 +339,12 @@ acrynite-lab-recovery postgres:17` then restore). The source database is untouch
 - **Direct WAL mode only** on the public `wal enable`. Stream mode exists in the codebase but
   only behind the legacy schedule-based flow; the lab uses the shared-path trick to make
   direct mode work with containerised PostgreSQL. (See the build spec, item 1.)
+- **Orphaned `running` backups are not reaped.** `backup run` writes a `running` manifest to
+  the catalog *before* `pg_basebackup` starts; if the process is killed (the `kill-backup`
+  fault's SIGKILL, a crash, a power loss) the manifest stays `running` forever. It is correctly
+  never treated as a recovery point — `recovery-points list` and `restore` only use `completed`
+  backups — but `acrynite backup list` keeps showing it as `running`. Expiring or failing stale
+  `running` manifests (e.g. on the next `backup run`) would be a worthwhile improvement to report.
 - **Physical PITR only.** Logical backup/restore (`--type logical`, `--target-database`) is
   out of scope for this lab.
 

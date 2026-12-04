@@ -1,0 +1,4 @@
+# Live run outputs are not committed; the illustrative sample/ is.
+run-*/
+!sample/
+!.gitignore

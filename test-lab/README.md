@@ -121,6 +121,69 @@ the lab only, never the source):
 
 Run either with no argument to list its modes.
 
+## Automated scenarios
+
+The faults above also drive an **automated scenario suite** that sets up a fresh lab, injects
+one failure, verifies the outcome, and writes a structured PASS/FAIL/SKIP report — no manual
+steps. Each scenario resets and rebuilds the lab first, so they are fully isolated.
+
+```sh
+./scripts/setup.sh                  # bring up a fresh lab + WAL + one base backup (manual work)
+./scripts/run-scenario.sh basic-pitr   # run one scenario in its own fresh lab
+./scripts/run-all.sh                # run the whole suite, then write a report
+RUN_LARGE=1 ./scripts/run-all.sh    # also run the slow large-database scenario
+./scripts/cleanup.sh                # reset (or: ./scripts/cleanup.sh destroy)
+```
+
+### The scenarios
+
+Each name below is a scenario you can run on its own with
+`./scripts/run-scenario.sh <name>` (add `--keep` to leave the recovery container up for
+inspection). They are also the names `run-all.sh` accepts. Every scenario resets and
+rebuilds the lab first, so each is fully isolated.
+
+| Scenario | Phase | What it tests | Run it |
+| --- | --- | --- | --- |
+| `basic-pitr` | P0 | Happy-path PITR: drop `customers`, recover to 100 rows at `T` | `./scripts/run-scenario.sh basic-pitr` |
+| `dropped-table` | P3 | Accidental `DELETE` of 40 rows, recovered to all 100 | `./scripts/run-scenario.sh dropped-table` |
+| `interrupted-backup` | P0 | SIGKILLed backup is never a recoverable point; next backup succeeds | `./scripts/run-scenario.sh interrupted-backup` |
+| `missing-wal` | P0 | Missing tail WAL → recovery fails with a clear coverage message | `./scripts/run-scenario.sh missing-wal` |
+| `wal-gap` | P0 | Mid-archive gap → replay stops at the gap (tail-only check misses it) | `./scripts/run-scenario.sh wal-gap` |
+| `corrupted-wal` | P1 | Bad CRC fails recovery; no half-replayed cluster promoted | `./scripts/run-scenario.sh corrupted-wal` |
+| `wal-interruption` | P1 | S3 outage during archiving → failures recorded, then catch-up | `./scripts/run-scenario.sh wal-interruption` |
+| `s3-outage` | P3 | S3 outage during a backup → not registered; next backup succeeds | `./scripts/run-scenario.sh s3-outage` |
+| `restore-interruption` | P1 | Killed restore → re-run auto-clears its container; foreign one refused | `./scripts/run-scenario.sh restore-interruption` |
+| `timeline-recovery` | P1 | Two targets (t1=100, t2=101) from one base backup across a timeline bump | `./scripts/run-scenario.sh timeline-recovery` |
+| `large-database` | P3 | Larger dataset backs up and recovers; durations/size recorded (needs `RUN_LARGE=1`) | `RUN_LARGE=1 ./scripts/run-scenario.sh large-database` |
+
+Each automated scenario mirrors a **manual** recovery scenario you can also walk through by
+hand — the fault scripts, step-by-step commands, and the exact message to expect are in
+[TESTING.md](TESTING.md#recovery-scenarios), and the automated↔manual mapping is in
+[TESTING.md](TESTING.md#what-each-scenario-maps-to).
+
+Reports land in `reports/run-<timestamp>/`: a `summary.md` table, machine-readable
+`summary.json` / `results.ndjson`, and per-scenario logs. See
+[scenarios/README.md](scenarios/README.md) for the catalog with full expected results, a
+sample report in [reports/sample/](reports/sample/), and
+[TESTING.md](TESTING.md#automated-scenario-runner) for the full reference.
+
+### Layout
+
+```text
+test-lab/
+├── scenarios/<name>/scenario.sh   # one file per automated scenario (+ catalog README)
+├── scripts/
+│   ├── lib.sh                      # shared helpers (runners, baseline, checks, reporting)
+│   ├── setup.sh / cleanup.sh       # fresh lab / teardown
+│   ├── run-scenario.sh / run-all.sh
+│   ├── generate-report.sh
+│   ├── break-things.sh / fault.sh  # data-change and storage/process fault drivers
+│   └── checkpoint.sh / verify-restore.sh
+├── reports/                        # run outputs (git-ignored) + a committed sample/
+├── fixtures/                       # optional data (e.g. large-seed.sql)
+├── docker-compose.yml · lab.sh · README.md · TESTING.md
+```
+
 ## lab.sh reference
 
 | Command | Does |

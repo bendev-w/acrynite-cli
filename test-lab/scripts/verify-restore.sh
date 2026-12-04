@@ -4,6 +4,11 @@
 #
 #   ./scripts/verify-restore.sh [T]
 #
+# Check #1 expects the recovered `customers` table to hold EXPECT_CUSTOMERS rows (default
+# 100, the seeded fixture). Scenarios that recover to a point AFTER an INSERT must override
+# it, e.g. the t2 restore in "Recovery to different timestamps" adds customer 9999:
+#   EXPECT_CUSTOMERS=101 ./scripts/verify-restore.sh "$(cat work/checkpoint.t2)"
+#
 # The recovered cluster is queried directly inside its container (docker exec), so no
 # psql client is needed on the host; the source is queried via docker compose exec.
 set -u
@@ -11,6 +16,7 @@ set -u
 cd "$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 
 REC="acrynite-lab-recovery"
+EXPECT_CUSTOMERS="${EXPECT_CUSTOMERS:-100}"
 
 T="${1:-}"
 if [ -z "$T" ] && [ -f work/checkpoint ]; then T="$(cat work/checkpoint)"; fi
@@ -37,12 +43,12 @@ fi
 
 pass=0; warn=0; fail=0
 
-# 1 — Dropped table is back.
+# 1 — Dropped table is back (and holds the expected row count for this target time).
 c="$(rq "SELECT count(*) FROM customers")"
-if [ "${c:-x}" = "100" ]; then
-  echo "PASS  #1 dropped table restored: customers = 100"; pass=$((pass+1))
+if [ "${c:-x}" = "$EXPECT_CUSTOMERS" ]; then
+  echo "PASS  #1 customers table restored: customers = $EXPECT_CUSTOMERS"; pass=$((pass+1))
 else
-  echo "FAIL  #1 customers = ${c:-<missing>} (expected 100)"; fail=$((fail+1))
+  echo "FAIL  #1 customers = ${c:-<missing>} (expected $EXPECT_CUSTOMERS)"; fail=$((fail+1))
 fi
 
 # 2 — Recovery stopped at T (recovered max(seq) == source max(seq) WHERE created_at <= T).

@@ -1,0 +1,57 @@
+# Acrynite test-lab — disaster-recovery scenario suite.
+#
+# Experimental and manual: it builds a Linux binary, brings up the Dockerised lab
+# (PostgreSQL + LocalStack S3), and runs recovery-failure scenarios against it. It is
+# heavier and slower than the unit tests, so it runs on demand (workflow_dispatch), not on
+# every push. The ubuntu-latest runner already has Docker and the compose plugin.
+name: test-lab
+
+on:
+  workflow_dispatch:
+    inputs:
+      scenarios:
+        description: "Space-separated scenario names, or blank for the default fast subset"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  scenarios:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build a Linux acrynite binary into the lab's shared folder
+        run: |
+          mkdir -p test-lab/work/bin
+          GOOS=linux GOARCH=amd64 go build -o test-lab/work/bin/acrynite .
+          chmod 0775 test-lab/work/bin/acrynite
+
+      - name: Run the scenario suite
+        working-directory: test-lab
+        env:
+          # Use the binary we just built, not a released download.
+          ACRYNITE_BINARY: ${LAB_WORK}/bin/acrynite
+        run: |
+          set -eu
+          sel='${{ github.event.inputs.scenarios }}'
+          if [ -z "$sel" ]; then
+            # A fast, deterministic subset by default; the full suite is available on demand.
+            sel="basic-pitr dropped-table wal-gap missing-wal corrupted-wal restore-interruption timeline-recovery"
+          fi
+          ./scripts/run-all.sh $sel
+
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-lab-reports
+          path: test-lab/reports/run-*/
+          if-no-files-found: ignore
