@@ -29,6 +29,7 @@ import (
 	"acrynite-cli/internal/provider"
 	"acrynite-cli/internal/restore"
 	"acrynite-cli/internal/wal"
+	"acrynite-cli/utils"
 
 	"github.com/spf13/cobra"
 )
@@ -179,7 +180,19 @@ var backupLimit int
 var backupCmd = &cobra.Command{Use: "backup", Short: "Run and inspect PostgreSQL backups"}
 var backupRunV2Cmd = &cobra.Command{Use: "run", Short: "Run a one-time backup", RunE: runBackupV2}
 var backupListV2Cmd = &cobra.Command{Use: "list", Short: "List individual backup runs", RunE: runBackupListV2}
-var backupShowV2Cmd = &cobra.Command{Use: "show <backup-id>", Short: "Show one backup manifest", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+
+type validationSummary struct {
+	OK      bool     `json:"ok"`
+	Reasons []string `json:"reasons,omitempty"`
+}
+
+// backupShowOutput inlines the manifest fields and adds a validation summary.
+type backupShowOutput struct {
+	*catalog.Manifest
+	Validation validationSummary `json:"validation"`
+}
+
+var backupShowV2Cmd = &cobra.Command{Use: "show <backup-id>", Short: "Show one backup manifest and its validation status", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 	c, err := catalog.NewManager()
 	if err != nil {
 		return err
@@ -188,8 +201,97 @@ var backupShowV2Cmd = &cobra.Command{Use: "show <backup-id>", Short: "Show one b
 	if err != nil {
 		return err
 	}
-	return json.NewEncoder(cmd.OutOrStdout()).Encode(v)
+	// Metadata-only validation: cheap and offline. Full integrity/WAL checks live in
+	// 'backup verify', which has to fetch the artifact.
+	summary := validationSummary{OK: true}
+	if verr := v.Validate(); verr != nil {
+		summary.OK = false
+		summary.Reasons = []string{verr.Error()}
+	}
+	if flowFormat == "json" {
+		return json.NewEncoder(cmd.OutOrStdout()).Encode(backupShowOutput{Manifest: v, Validation: summary})
+	}
+	out := cmd.OutOrStdout()
+	fmt.Fprintf(out, "Backup ID:    %s\n", v.ID)
+	fmt.Fprintf(out, "Database:     %s\n", v.Database)
+	fmt.Fprintf(out, "Type:         %s\n", v.Type)
+	fmt.Fprintf(out, "Status:       %s\n", v.Status)
+	if v.Label != "" {
+		fmt.Fprintf(out, "Label:        %s\n", v.Label)
+	}
+	fmt.Fprintf(out, "Started:      %s\n", v.StartedAt.Format(time.RFC3339))
+	if !v.CompletedAt.IsZero() {
+		fmt.Fprintf(out, "Completed:    %s\n", v.CompletedAt.Format(time.RFC3339))
+	}
+	fmt.Fprintf(out, "Size:         %d bytes\n", v.SizeBytes)
+	fmt.Fprintf(out, "Checksum:     %s\n", orNone(v.Checksum))
+	fmt.Fprintf(out, "Storage:      %s\n", displayStorage(v.Storage))
+	if v.PostgresVersion != "" {
+		fmt.Fprintf(out, "PG version:   %s\n", v.PostgresVersion)
+	}
+	if v.ClusterIdentifier != "" {
+		fmt.Fprintf(out, "Cluster ID:   %s\n", v.ClusterIdentifier)
+	}
+	if v.Timeline != "" {
+		fmt.Fprintf(out, "Timeline:     %s\n", v.Timeline)
+	}
+	if v.StartLSN != "" || v.EndLSN != "" {
+		fmt.Fprintf(out, "WAL range:    %s .. %s\n", orNone(v.StartLSN), orNone(v.EndLSN))
+	}
+	if v.WALStorage != nil {
+		fmt.Fprintf(out, "WAL storage:  %s\n", displayStorage(*v.WALStorage))
+	}
+	if len(v.Contents) > 0 {
+		fmt.Fprintf(out, "Contents:     %s\n", strings.Join(v.Contents, ", "))
+	}
+	if v.Error != "" {
+		fmt.Fprintf(out, "Error:        %s\n", v.Error)
+	}
+	status := "VALID"
+	if !summary.OK {
+		status = "INVALID"
+	}
+	fmt.Fprintf(out, "Validation:   %s", status)
+	if len(summary.Reasons) > 0 {
+		fmt.Fprintf(out, " (%s)", strings.Join(summary.Reasons, "; "))
+	}
+	fmt.Fprintln(out)
+	if summary.OK {
+		fmt.Fprintf(out, "Run 'acrynite backup verify %s' for a full integrity and WAL check.\n", v.ID)
+	}
+	return nil
 }}
+
+var backupVerifySkipWAL bool
+var backupVerifyV2Cmd = &cobra.Command{Use: "verify <backup-id>", Short: "Verify a backup's integrity, completeness and WAL continuity", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+	c, err := catalog.NewManager()
+	if err != nil {
+		return err
+	}
+	m, err := c.GetBackup(args[0])
+	if err != nil {
+		return err
+	}
+	report := verifyBackup(m, verifyOptions{wal: !backupVerifySkipWAL})
+	if flowFormat == "json" {
+		if err := json.NewEncoder(cmd.OutOrStdout()).Encode(report); err != nil {
+			return err
+		}
+	} else {
+		fmt.Fprintln(cmd.OutOrStdout(), report.String())
+	}
+	if !report.OK {
+		return fmt.Errorf("backup %s failed verification", m.ID)
+	}
+	return nil
+}}
+
+func orNone(s string) string {
+	if s == "" {
+		return "(none)"
+	}
+	return s
+}
 
 func runBackupV2(cmd *cobra.Command, _ []string) error {
 	if backupDatabase == "" || backupType == "" {
@@ -217,7 +319,7 @@ func runBackupV2(cmd *cobra.Command, _ []string) error {
 		return err
 	}
 	id := backupID()
-	manifest := &catalog.Manifest{ID: id, Type: backupType, Status: catalog.StatusRunning, Database: backupDatabase, Label: backupLabel, StartedAt: time.Now().UTC()}
+	manifest := &catalog.Manifest{ID: id, Type: backupType, Status: catalog.StatusPending, Database: backupDatabase, Label: backupLabel, StartedAt: time.Now().UTC()}
 	var loc *location.Config
 	var destDir string
 	if backupStorage != "" {
@@ -253,16 +355,28 @@ func runBackupV2(cmd *cobra.Command, _ []string) error {
 		_ = db.QueryRow("SELECT system_identifier::text FROM pg_control_system()").Scan(&manifest.ClusterIdentifier)
 		_ = db.Close()
 	}
+	// The work is about to start: record running so an interrupted run is visible as
+	// such and can later be reconciled to incomplete.
+	manifest.Status = catalog.StatusRunning
+	if err = c.PutBackup(manifest); err != nil {
+		return err
+	}
 	var artifact string
 	if backupType == catalog.TypeLogical {
 		artifact = filepath.Join(destDir, id+".sql")
 		err = backup.PerformPostgresDump(dbCfg, artifact)
 	} else {
-		artifact, err = backup.PerformBaseBackup(dbCfg, backupDatabase, destDir)
+		var meta backup.BaseBackupMeta
+		artifact, meta, err = backup.PerformBaseBackupWithMeta(dbCfg, backupDatabase, destDir)
 		if err == nil {
 			renamed := filepath.Join(destDir, id+".tar")
 			err = os.Rename(artifact, renamed)
 			artifact = renamed
+		}
+		manifest.StartLSN = meta.StartLSN
+		manifest.EndLSN = meta.EndLSN
+		if meta.Timeline != "" {
+			manifest.Timeline = meta.Timeline
 		}
 	}
 	if err != nil {
@@ -273,6 +387,29 @@ func runBackupV2(cmd *cobra.Command, _ []string) error {
 		return fail(err)
 	}
 	manifest.SizeBytes = info.Size()
+
+	// Checksum and completeness: the run is only trustworthy once the artifact exists,
+	// is non-empty, carries every required file, and has an integrity digest recorded.
+	sum, err := utils.SHA256File(artifact)
+	if err != nil {
+		return fail(fmt.Errorf("checksum backup artifact: %w", err))
+	}
+	manifest.Checksum = "sha256:" + sum
+	if backupType == catalog.TypePhysical {
+		members, merr := tarMemberNames(artifact)
+		if merr != nil {
+			return fail(merr)
+		}
+		manifest.Contents = members
+		if merr := requirePhysicalMembers(members); merr != nil {
+			return fail(merr)
+		}
+	} else {
+		if manifest.SizeBytes == 0 {
+			return fail(fmt.Errorf("logical backup produced an empty file"))
+		}
+		manifest.Contents = []string{"postgresql SQL dump"}
+	}
 	if loc != nil {
 		ref, uploadErr := loc.UploadBackup(artifact, backupDatabase)
 		if uploadErr != nil {
@@ -307,6 +444,8 @@ func runBackupListV2(cmd *cobra.Command, _ []string) error {
 	if err != nil {
 		return err
 	}
+	// Surface any interrupted runs as incomplete before listing.
+	_, _ = c.ReconcileRunning(catalog.DefaultRunningGrace)
 	items := c.ListBackups(backupDatabase, backupListType, backupListStatus, backupListStorage, backupLimit)
 	if flowFormat == "json" {
 		return json.NewEncoder(cmd.OutOrStdout()).Encode(items)
@@ -597,6 +736,7 @@ var recoveryPointsListCmd = &cobra.Command{Use: "list", Short: "List known physi
 	if err != nil {
 		return err
 	}
+	_, _ = c.ReconcileRunning(catalog.DefaultRunningGrace)
 	items := c.ListBackups(recoveryDatabase, catalog.TypePhysical, catalog.StatusCompleted, "", 0)
 	if len(items) == 0 {
 		fmt.Fprintln(cmd.OutOrStdout(), "No completed physical backups are catalogued.")
@@ -618,6 +758,7 @@ var recoveryPointsListCmd = &cobra.Command{Use: "list", Short: "List known physi
 
 var restoreBackupID, restoreDatabase, restoreTarget, restoreTargetTime, restoreTargetDatabase, restoreContainerName, restorePublishPort string
 var restoreLatest bool
+var restoreSkipVerify bool
 var restoreCmd = &cobra.Command{Use: "restore", Short: "Plan and run safe PostgreSQL restores"}
 var restorePlanCmd = &cobra.Command{Use: "plan", Short: "Preview a restore plan", RunE: runRestorePlan}
 var restoreRunCmd = &cobra.Command{Use: "run", Short: "Run a logical restore or prepare a physical Docker recovery", RunE: runRestoreRun}
@@ -627,6 +768,8 @@ func selectRestoreBackup() (*catalog.Manifest, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Quarantine interrupted runs so they are never selected as a recovery point.
+	_, _ = c.ReconcileRunning(catalog.DefaultRunningGrace)
 	if restoreBackupID != "" && restoreLatest {
 		return nil, fmt.Errorf("--backup-id and --latest are mutually exclusive")
 	}
@@ -693,6 +836,9 @@ func runRestorePlan(cmd *cobra.Command, _ []string) error {
 	if err != nil {
 		return err
 	}
+	if err := gateRestoreVerify(cmd, m); err != nil {
+		return err
+	}
 	if m.Type != catalog.TypePhysical {
 		return fmt.Errorf("backup %q is logical; use restore run --backup-id %s --target-database <name>", m.ID, m.ID)
 	}
@@ -719,6 +865,9 @@ func runRestoreRun(cmd *cobra.Command, _ []string) error {
 	// Same selection as 'restore plan', so a previewed plan runs against the same backup.
 	m, err := selectRestoreBackup()
 	if err != nil {
+		return err
+	}
+	if err := gateRestoreVerify(cmd, m); err != nil {
 		return err
 	}
 	if restoreBackupID == "" {
@@ -918,6 +1067,55 @@ func recoveryFailureHint(logs string) string {
 		"    \"SELECT pg_switch_wal();\", wait for 'acrynite wal status' to advance, and retry;\n" +
 		"  - choose a --target-time at or before " + last + "; or\n" +
 		"  - omit --target-time to recover to the latest archived WAL."
+}
+
+// tarMemberNames lists the base names of the regular files inside a base-backup
+// archive (the outer, uncompressed tar produced by bundleDirectory).
+func tarMemberNames(path string) ([]string, error) {
+	in, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer in.Close()
+	tr := tar.NewReader(in)
+	var names []string
+	for {
+		h, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("read backup archive %s: %w", filepath.Base(path), err)
+		}
+		if h.Typeflag == tar.TypeReg {
+			names = append(names, filepath.Base(h.Name))
+		}
+	}
+	return names, nil
+}
+
+// requirePhysicalMembers confirms a physical backup contains the files a restore
+// depends on: the cluster data (base.tar.gz) and the WAL streamed with it
+// (pg_wal.tar.gz, from pg_basebackup -X stream).
+func requirePhysicalMembers(members []string) error {
+	has := func(name string) bool {
+		for _, m := range members {
+			if m == name {
+				return true
+			}
+		}
+		return false
+	}
+	var missing []string
+	for _, required := range []string{"base.tar.gz", "pg_wal.tar.gz"} {
+		if !has(required) {
+			missing = append(missing, required)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("physical backup is incomplete: missing %s", strings.Join(missing, ", "))
+	}
+	return nil
 }
 
 func extractBaseBackup(archivePath, dataDir string) error {
@@ -1134,7 +1332,35 @@ func validateWALArchive(dataDir, walDir string, hasTargetTime bool) (string, err
 		}
 		return msg + "; recovery will stop at the end of the base backup", nil
 	}
+	// The archive reaches past the base backup; make sure there are no gaps in the
+	// sequence in between, which would stall replay partway through.
+	present := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if !e.IsDir() && walSegmentName.MatchString(e.Name()) {
+			present = append(present, e.Name())
+		}
+	}
+	missing, cerr := wal.ValidateContinuity(present, start, "")
+	if cerr != nil {
+		return "", fmt.Errorf("validate WAL continuity: %w", cerr)
+	}
+	if len(missing) > 0 {
+		msg := fmt.Sprintf("archived WAL is missing %d segment(s) after the base backup (%s)", len(missing), summarizeSegments(missing))
+		if hasTargetTime {
+			return "", fmt.Errorf("%s; point-in-time recovery cannot replay across the gap", msg)
+		}
+		return msg + "; recovery will stop at the gap", nil
+	}
 	return "", nil
+}
+
+// summarizeSegments renders up to five segment names for an error or warning message.
+func summarizeSegments(segs []string) string {
+	const max = 5
+	if len(segs) <= max {
+		return strings.Join(segs, ", ")
+	}
+	return strings.Join(segs[:max], ", ") + fmt.Sprintf(", … and %d more", len(segs)-max)
 }
 
 const recoveryLabel = "acrynite.recovery-backup"
@@ -1227,7 +1453,7 @@ func init() {
 	storageRegisterCmd.Flags().StringVar(&storageAccessKey, "access-key", "", "S3 access key")
 	storageRegisterCmd.Flags().StringVar(&storageSecretKey, "secret-key", "", "S3 secret key")
 	storageListCmd.Flags().StringVar(&flowFormat, "format", "table", "table or json")
-	backupCmd.AddCommand(backupRunV2Cmd, backupListV2Cmd, backupShowV2Cmd)
+	backupCmd.AddCommand(backupRunV2Cmd, backupListV2Cmd, backupShowV2Cmd, backupVerifyV2Cmd)
 	backupRunV2Cmd.Flags().StringVar(&backupDatabase, "database", "", "Registered source database")
 	backupRunV2Cmd.Flags().StringVar(&backupType, "type", "", "physical or logical")
 	backupRunV2Cmd.Flags().StringVar(&backupStorage, "storage", "", "Registered S3 storage")
@@ -1239,6 +1465,9 @@ func init() {
 	backupListV2Cmd.Flags().StringVar(&backupListStatus, "status", "", "completed or failed")
 	backupListV2Cmd.Flags().IntVar(&backupLimit, "limit", 0, "Maximum results")
 	backupListV2Cmd.Flags().StringVar(&flowFormat, "format", "table", "table or json")
+	backupShowV2Cmd.Flags().StringVar(&flowFormat, "format", "json", "table or json")
+	backupVerifyV2Cmd.Flags().StringVar(&flowFormat, "format", "table", "table or json")
+	backupVerifyV2Cmd.Flags().BoolVar(&backupVerifySkipWAL, "skip-wal", false, "Skip WAL-continuity validation (physical backups)")
 	scheduleCmd.AddCommand(scheduleCreateCmd, scheduleListCmd, scheduleDaemonCmd)
 	scheduleCreateCmd.Flags().StringVar(&scheduleDatabase, "database", "", "Registered source database")
 	scheduleCreateCmd.Flags().StringVar(&scheduleType, "type", "", "physical or logical")
@@ -1263,6 +1492,7 @@ func init() {
 		v.Flags().StringVar(&restoreTarget, "target", "", "Physical target (docker)")
 		v.Flags().StringVar(&restoreTargetTime, "target-time", "", "RFC3339 recovery timestamp")
 		v.Flags().BoolVar(&restoreLatest, "latest", false, "Recover latest verified state")
+		v.Flags().BoolVar(&restoreSkipVerify, "skip-verify", false, "Skip pre-restore integrity and metadata verification")
 	}
 	restoreRunCmd.Flags().StringVar(&restoreTargetDatabase, "target-database", "", "Registered logical-restore target database")
 	restoreRunCmd.Flags().StringVar(&restoreContainerName, "container-name", "", "Recovery container name")
@@ -1344,6 +1574,195 @@ func materializeArtifact(m *catalog.Manifest) (string, func(), error) {
 	}
 	return out, func() { _ = os.RemoveAll(dir) }, nil
 }
+
+// verifyOptions controls how thorough a backup verification is.
+type verifyOptions struct {
+	wal bool // also validate WAL continuity for physical backups (downloads the archive)
+}
+
+type verifyCheck struct {
+	Name   string `json:"name"`
+	OK     bool   `json:"ok"`
+	Detail string `json:"detail,omitempty"`
+}
+
+type verifyReport struct {
+	BackupID string        `json:"backup_id"`
+	Type     string        `json:"type"`
+	Status   string        `json:"status"`
+	OK       bool          `json:"ok"`
+	Checks   []verifyCheck `json:"checks"`
+}
+
+func (r *verifyReport) add(name string, ok bool, detail string) {
+	if !ok {
+		r.OK = false
+	}
+	r.Checks = append(r.Checks, verifyCheck{Name: name, OK: ok, Detail: detail})
+}
+
+func (r *verifyReport) String() string {
+	var b strings.Builder
+	status := "VALID"
+	if !r.OK {
+		status = "INVALID"
+	}
+	fmt.Fprintf(&b, "Backup %s (%s) — %s\n", r.BackupID, r.Type, status)
+	for _, c := range r.Checks {
+		mark := "ok  "
+		if !c.OK {
+			mark = "FAIL"
+		}
+		fmt.Fprintf(&b, "  [%s] %s", mark, c.Name)
+		if c.Detail != "" {
+			fmt.Fprintf(&b, ": %s", c.Detail)
+		}
+		b.WriteByte('\n')
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+// verifyBackup checks that a catalogued backup can be trusted: its metadata is sound,
+// the stored artifact exists, matches its recorded size and checksum, contains every
+// required file, and (for physical backups, when opts.wal is set) its WAL archive has
+// no gaps from the base backup onward. It never mutates the catalog.
+func verifyBackup(m *catalog.Manifest, opts verifyOptions) *verifyReport {
+	r := &verifyReport{BackupID: m.ID, Type: m.Type, Status: m.Status, OK: true}
+
+	// 1. Metadata — if the record itself is unusable, deeper checks are meaningless.
+	if err := m.Validate(); err != nil {
+		r.add("metadata", false, err.Error())
+		return r
+	}
+	r.add("metadata", true, "manifest complete; status completed")
+
+	// 2. Integrity and completeness.
+	file, cleanup, err := materializeArtifact(m)
+	if err != nil {
+		r.add("artifact available", false, err.Error())
+		return r
+	}
+	defer cleanup()
+	r.add("artifact available", true, displayStorage(m.Storage))
+
+	if info, statErr := os.Stat(file); statErr != nil {
+		r.add("size", false, statErr.Error())
+	} else if m.SizeBytes > 0 && info.Size() != m.SizeBytes {
+		r.add("size", false, fmt.Sprintf("artifact is %d bytes but the manifest records %d", info.Size(), m.SizeBytes))
+	} else {
+		r.add("size", true, fmt.Sprintf("%d bytes", info.Size()))
+	}
+
+	expected := strings.TrimPrefix(m.Checksum, "sha256:")
+	if sum, hErr := utils.SHA256File(file); hErr != nil {
+		r.add("integrity (sha256)", false, hErr.Error())
+	} else if !strings.EqualFold(sum, expected) {
+		r.add("integrity (sha256)", false, "checksum mismatch: the artifact has been modified or corrupted since it was created")
+	} else {
+		r.add("integrity (sha256)", true, "checksum matches")
+	}
+
+	if m.Type == catalog.TypePhysical {
+		if members, mErr := tarMemberNames(file); mErr != nil {
+			r.add("completeness", false, mErr.Error())
+		} else if cErr := requirePhysicalMembers(members); cErr != nil {
+			r.add("completeness", false, cErr.Error())
+		} else {
+			r.add("completeness", true, "base.tar.gz and pg_wal.tar.gz present")
+		}
+	} else {
+		if res, vErr := restore.ValidateBackupFile(file, ""); vErr != nil {
+			r.add("completeness", false, vErr.Error())
+		} else if !res.IsValid {
+			r.add("completeness", false, strings.Join(res.Errors, "; "))
+		} else {
+			r.add("completeness", true, fmt.Sprintf("%s dump, %d statement(s)", res.DetectedType, res.StatementCount))
+		}
+	}
+
+	// 3. WAL continuity (physical only).
+	if opts.wal && m.Type == catalog.TypePhysical {
+		verifyWALContinuity(r, m)
+	}
+	return r
+}
+
+// gateRestoreVerify runs the pre-restore verification gate: metadata + integrity and
+// completeness (WAL continuity is validated inline during a physical restore, so it is
+// not re-downloaded here). It is bypassed by --skip-verify.
+func gateRestoreVerify(cmd *cobra.Command, m *catalog.Manifest) error {
+	if restoreSkipVerify {
+		fmt.Fprintln(cmd.OutOrStdout(), "Skipping pre-restore verification (--skip-verify).")
+		return nil
+	}
+	report := verifyBackup(m, verifyOptions{wal: false})
+	if !report.OK {
+		fmt.Fprintln(cmd.ErrOrStderr(), report.String())
+		return fmt.Errorf("backup %s failed verification; fix the backup or re-run with --skip-verify to override", m.ID)
+	}
+	return nil
+}
+
+// verifyWALContinuity adds the WAL-continuity check to a report for a physical backup.
+func verifyWALContinuity(r *verifyReport, m *catalog.Manifest) {
+	if m.WALStorage == nil {
+		r.add("wal continuity", true, "no WAL destination recorded (base-backup state only)")
+		return
+	}
+	start, err := manifestStartSegment(m)
+	if err != nil {
+		r.add("wal continuity", false, err.Error())
+		return
+	}
+	tmp, err := os.MkdirTemp("", "acrynite-verify-wal-")
+	if err != nil {
+		r.add("wal continuity", false, err.Error())
+		return
+	}
+	defer os.RemoveAll(tmp)
+	walDir, err := prepareWALArchive(*m.WALStorage, tmp)
+	if err != nil {
+		r.add("wal continuity", false, err.Error())
+		return
+	}
+	entries, err := os.ReadDir(walDir)
+	if err != nil {
+		r.add("wal continuity", false, fmt.Errorf("read WAL archive: %w", err).Error())
+		return
+	}
+	present := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if !e.IsDir() && walSegmentName.MatchString(e.Name()) {
+			present = append(present, e.Name())
+		}
+	}
+	missing, cErr := wal.ValidateContinuity(present, start, "")
+	if cErr != nil {
+		r.add("wal continuity", false, cErr.Error())
+		return
+	}
+	if len(missing) > 0 {
+		r.add("wal continuity", false, fmt.Sprintf("missing %d segment(s) after the base backup: %s", len(missing), summarizeSegments(missing)))
+		return
+	}
+	r.add("wal continuity", true, "no gaps from the base backup to the end of the archive")
+}
+
+// manifestStartSegment derives the first WAL segment a physical backup needs from its
+// recorded start LSN and timeline.
+func manifestStartSegment(m *catalog.Manifest) (string, error) {
+	if m.StartLSN == "" {
+		return "", fmt.Errorf("manifest has no recorded start LSN; WAL continuity cannot be checked (re-run the backup to record it)")
+	}
+	tli := 1
+	if m.Timeline != "" {
+		if n, err := strconv.Atoi(m.Timeline); err == nil && n > 0 {
+			tli = n
+		}
+	}
+	return wal.SegmentFromLSN(m.StartLSN, uint32(tli))
+}
+
 func backupID() string {
 	b := make([]byte, 2)
 	if _, err := rand.Read(b); err != nil {

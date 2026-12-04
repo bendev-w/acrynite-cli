@@ -2,6 +2,8 @@
 package utils
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
@@ -71,7 +73,7 @@ func AppendToFile(path string, content []byte) error {
 		return err
 	}
 	defer f.Close()
-	
+
 	_, err = f.Write(content)
 	return err
 }
@@ -107,7 +109,7 @@ func MoveFile(src, dst string) error {
 	if err := CreateDir(dstDir); err != nil {
 		return err
 	}
-	
+
 	return os.Rename(src, dst)
 }
 
@@ -261,6 +263,22 @@ func GetFileSize(path string) (int64, error) {
 	return info.Size(), nil
 }
 
+// SHA256File streams a file through SHA-256 and returns the digest as lowercase hex.
+// It is used to checksum backup artifacts for integrity verification.
+func SHA256File(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", fmt.Errorf("failed to hash %s: %w", path, err)
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
 // GetFileModTime returns the modification time of a file
 func GetFileModTime(path string) (time.Time, error) {
 	info, err := os.Stat(path)
@@ -307,5 +325,3 @@ func EnsureDirExists(path string) error {
 	}
 	return CreateDir(path)
 }
-
-

@@ -61,30 +61,69 @@ func ResolveReceiveWALExecutable(customDumpPath string) (string, error) {
 	return resolveExecutable("pg_receivewal", "postgres", customDumpPath)
 }
 
+// BaseBackupMeta carries the write-ahead log coordinates pg_basebackup reports for a
+// physical base backup. They are recorded in the backup manifest so a restore can
+// reason about exactly which WAL range the backup spans.
+type BaseBackupMeta struct {
+	StartLSN string // e.g. "0/2000028"
+	EndLSN   string // e.g. "0/2000138"
+	Timeline string // timeline the backup started on, e.g. "1"
+}
+
+var (
+	w21StartPoint = regexp.MustCompile(`(?i)write-ahead log start point:\s*([0-9A-F]+/[0-9A-F]+)(?:\s+on timeline\s+(\d+))?`)
+	walEndPoint   = regexp.MustCompile(`(?i)write-ahead log end point:\s*([0-9A-F]+/[0-9A-F]+)`)
+)
+
+// parseBaseBackupMeta extracts the start/end LSN and timeline from pg_basebackup's
+// verbose (-v) stderr output.
+func parseBaseBackupMeta(stderr string) BaseBackupMeta {
+	var meta BaseBackupMeta
+	if m := w21StartPoint.FindStringSubmatch(stderr); m != nil {
+		meta.StartLSN = m[1]
+		if len(m) > 2 {
+			meta.Timeline = m[2]
+		}
+	}
+	if m := walEndPoint.FindStringSubmatch(stderr); m != nil {
+		meta.EndLSN = m[1]
+	}
+	return meta
+}
+
 // PerformBaseBackup takes a physical base backup of the whole PostgreSQL cluster with
 // pg_basebackup and packs the result into a single "<db>_basebackup_<timestamp>.tar" file
 // inside outputDir. Combined with WAL archiving it enables point-in-time recovery.
 func PerformBaseBackup(config *database.DBConfig, dbName, outputDir string) (string, error) {
+	path, _, err := PerformBaseBackupWithMeta(config, dbName, outputDir)
+	return path, err
+}
+
+// PerformBaseBackupWithMeta behaves like PerformBaseBackup but also returns the WAL
+// coordinates (start/end LSN and timeline) pg_basebackup reports, for recording in the
+// backup manifest.
+func PerformBaseBackupWithMeta(config *database.DBConfig, dbName, outputDir string) (string, BaseBackupMeta, error) {
 	if config.Type != "postgres" {
-		return "", fmt.Errorf("pg_basebackup is only supported for PostgreSQL databases ('%s' is %s)", dbName, config.Type)
+		return "", BaseBackupMeta{}, fmt.Errorf("pg_basebackup is only supported for PostgreSQL databases ('%s' is %s)", dbName, config.Type)
 	}
 
 	exe, err := ResolveBaseBackupExecutable(config.DumpPath)
 	if err != nil {
-		return "", err
+		return "", BaseBackupMeta{}, err
 	}
 	if err := utils.EnsureDirExists(outputDir); err != nil {
-		return "", fmt.Errorf("failed to create backup directory: %w", err)
+		return "", BaseBackupMeta{}, fmt.Errorf("failed to create backup directory: %w", err)
 	}
 
 	workDir, err := os.MkdirTemp(outputDir, ".basebackup-*")
 	if err != nil {
-		return "", classifyBaseBackupError("", fmt.Errorf("cannot create working directory in '%s': %w", outputDir, err))
+		return "", BaseBackupMeta{}, classifyBaseBackupError("", fmt.Errorf("cannot create working directory in '%s': %w", outputDir, err))
 	}
 	defer os.RemoveAll(workDir)
 
 	// -X stream makes the backup self-contained by streaming the WAL needed to reach a
-	// consistent state; archived WAL then provides everything after it.
+	// consistent state; archived WAL then provides everything after it. -v makes
+	// pg_basebackup report the start/end WAL locations so we can record them.
 	args := []string{
 		"-h", config.Host,
 		"-p", fmt.Sprintf("%d", config.Port),
@@ -94,6 +133,7 @@ func PerformBaseBackup(config *database.DBConfig, dbName, outputDir string) (str
 		"-z",
 		"-X", "stream",
 		"--checkpoint=fast",
+		"-v",
 		"-w", // never prompt: scheduled runs have no terminal
 	}
 
@@ -112,21 +152,22 @@ func PerformBaseBackup(config *database.DBConfig, dbName, outputDir string) (str
 	cmd.Stdout = io.Discard
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return "", classifyBaseBackupError(stderr.String(), err)
+		return "", BaseBackupMeta{}, classifyBaseBackupError(stderr.String(), err)
 	}
+	meta := parseBaseBackupMeta(stderr.String())
 	utils.Success("pg_basebackup finished; packaging backup files")
 
 	timestamp := utils.Now(utils.TimestampBackup)
 	finalPath := filepath.Join(outputDir, fmt.Sprintf("%s%s%s.tar", dbName, BaseBackupInfix, timestamp))
 	if err := bundleDirectory(workDir, finalPath); err != nil {
-		return "", err
+		return "", BaseBackupMeta{}, err
 	}
 
 	if size, sizeErr := utils.GetFileSize(finalPath); sizeErr == nil {
 		utils.Info("Base backup size: %.2f MB", float64(size)/(1024*1024))
 	}
 	utils.Success("Base backup created: %s", finalPath)
-	return finalPath, nil
+	return finalPath, meta, nil
 }
 
 // PerformBaseBackupToLocation takes a base backup in stagingPath and, for remote locations,

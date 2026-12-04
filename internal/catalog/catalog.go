@@ -13,11 +13,19 @@ import (
 )
 
 const (
-	TypeLogical     = "logical"
-	TypePhysical    = "physical"
-	StatusRunning   = "running"
-	StatusCompleted = "completed"
-	StatusFailed    = "failed"
+	TypeLogical  = "logical"
+	TypePhysical = "physical"
+
+	// Backup lifecycle states.
+	StatusPending    = "pending"    // catalogued, work not started yet
+	StatusRunning    = "running"    // dump/basebackup in progress
+	StatusCompleted  = "completed"  // artifact produced, checksummed and manifested
+	StatusFailed     = "failed"     // the run returned an error
+	StatusIncomplete = "incomplete" // the run was interrupted and never finished; not restorable
+
+	// DefaultRunningGrace is how long a backup may stay in pending/running before
+	// ReconcileRunning treats it as an interrupted (incomplete) run.
+	DefaultRunningGrace = 6 * time.Hour
 )
 
 type StorageLocator struct {
@@ -41,12 +49,54 @@ type Manifest struct {
 	StartedAt         time.Time       `json:"started_at"`
 	CompletedAt       time.Time       `json:"completed_at,omitempty"`
 	SizeBytes         int64           `json:"size_bytes,omitempty"`
+	Checksum          string          `json:"checksum,omitempty"` // "sha256:<hex>" of the artifact
 	PostgresVersion   string          `json:"postgres_version,omitempty"`
 	ClusterIdentifier string          `json:"cluster_identifier,omitempty"`
 	Timeline          string          `json:"timeline,omitempty"`
+	StartLSN          string          `json:"start_lsn,omitempty"`
+	EndLSN            string          `json:"end_lsn,omitempty"`
+	Contents          []string        `json:"contents,omitempty"` // physical: tar members; logical: detected dump type
 	Storage           StorageLocator  `json:"storage"`
 	WALStorage        *StorageLocator `json:"wal_storage,omitempty"`
 	Error             string          `json:"error,omitempty"`
+}
+
+// Validate performs pure, offline metadata validation of a manifest: it confirms
+// the record describes a usable, completed backup before a restore is allowed to
+// trust it. It does not touch the artifact or storage. It returns a descriptive
+// error naming the first problem found, or nil when the metadata is sound.
+func (m *Manifest) Validate() error {
+	if m == nil {
+		return fmt.Errorf("backup manifest is missing")
+	}
+	if m.ID == "" {
+		return fmt.Errorf("backup manifest has no ID")
+	}
+	if m.Database == "" {
+		return fmt.Errorf("backup %q records no source database", m.ID)
+	}
+	if m.Type != TypeLogical && m.Type != TypePhysical {
+		return fmt.Errorf("backup %q has an unknown type %q (expected physical or logical)", m.ID, m.Type)
+	}
+	switch m.Status {
+	case StatusCompleted:
+		// ok
+	case StatusIncomplete:
+		return fmt.Errorf("backup %q is incomplete (its run was interrupted) and cannot be used", m.ID)
+	case StatusFailed:
+		return fmt.Errorf("backup %q failed and cannot be used", m.ID)
+	case StatusPending, StatusRunning:
+		return fmt.Errorf("backup %q has not finished (status %s)", m.ID, m.Status)
+	default:
+		return fmt.Errorf("backup %q has an unknown status %q", m.ID, m.Status)
+	}
+	if m.Storage.Artifact == "" {
+		return fmt.Errorf("backup %q records no stored artifact", m.ID)
+	}
+	if m.Checksum == "" {
+		return fmt.Errorf("backup %q has no recorded checksum; its integrity cannot be verified", m.ID)
+	}
+	return nil
 }
 
 type Schedule struct {
@@ -119,6 +169,42 @@ func (m *Manager) PutBackup(manifest *Manifest) error {
 	defer m.mu.Unlock()
 	m.data.Backups[manifest.ID] = manifest
 	return m.saveLocked()
+}
+
+// ReconcileRunning quarantines interrupted backups. A backup left in pending or
+// running with no completion time, whose start is older than grace, is assumed to
+// have been interrupted (the process died before writing a terminal status) and is
+// flipped to incomplete so it can never be mistaken for a valid recovery point. It
+// returns the number of records changed.
+func (m *Manager) ReconcileRunning(grace time.Duration) (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cutoff := time.Now().Add(-grace)
+	changed := 0
+	for _, b := range m.data.Backups {
+		if b.Status != StatusPending && b.Status != StatusRunning {
+			continue
+		}
+		if !b.CompletedAt.IsZero() {
+			continue
+		}
+		if b.StartedAt.After(cutoff) {
+			continue
+		}
+		prior := b.Status
+		b.Status = StatusIncomplete
+		b.CompletedAt = time.Now().UTC()
+		if b.Error == "" {
+			b.Error = fmt.Sprintf("backup was still %s after %s; marked incomplete (the run was interrupted)", prior, grace)
+		}
+		changed++
+	}
+	if changed > 0 {
+		if err := m.saveLocked(); err != nil {
+			return 0, err
+		}
+	}
+	return changed, nil
 }
 
 func (m *Manager) GetBackup(id string) (*Manifest, error) {
