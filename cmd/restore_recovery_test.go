@@ -76,6 +76,7 @@ func TestConfigureRecoveryPITR(t *testing.T) {
 		"restore_command = 'test -f /wal_archive/%f && cp /wal_archive/%f %p'",
 		"recovery_target_time = '2026-10-26 21:00:00+00'",
 		"recovery_target_action = 'promote'",
+		"recovery_target_timeline = 'latest'",
 		"archive_mode = 'off'",
 	} {
 		if !strings.Contains(conf, want) {

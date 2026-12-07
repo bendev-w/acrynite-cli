@@ -75,6 +75,46 @@ func SegmentFromLSN(lsn string, timeline uint32) (string, error) {
 	return fmt.Sprintf("%08X%08X%08X", timeline, segNo/segmentsPerLogID, segNo%segmentsPerLogID), nil
 }
 
+// Timeline returns the timeline id encoded in a WAL segment file name, and false if
+// the name is not a segment (for example a .history file).
+func Timeline(name string) (uint32, bool) {
+	tli, _, err := segPosition(name)
+	if err != nil {
+		return 0, false
+	}
+	return tli, true
+}
+
+// TimelinesPresent returns, in ascending order, the distinct timelines that the given
+// segment file names belong to. Non-segment names are ignored.
+func TimelinesPresent(names []string) []uint32 {
+	seen := make(map[uint32]bool)
+	for _, n := range names {
+		if tli, ok := Timeline(n); ok {
+			seen[tli] = true
+		}
+	}
+	out := make([]uint32, 0, len(seen))
+	for t := range seen {
+		out = append(out, t)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
+}
+
+// RequiredHistoryFiles returns the timeline-history file names a recovery needs in
+// order to follow the timelines present in an archive. Every timeline greater than 1
+// that appears requires a "<timeline>.history" file; timeline 1 has no history.
+func RequiredHistoryFiles(present []string) []string {
+	var out []string
+	for _, tli := range TimelinesPresent(present) {
+		if tli > 1 {
+			out = append(out, fmt.Sprintf("%08X.history", tli))
+		}
+	}
+	return out
+}
+
 // NextSegment returns the WAL segment that immediately follows name on the same
 // timeline, wrapping the segment number into the next logical log at the 16 MB
 // boundary (…FF -> next logID, …00).

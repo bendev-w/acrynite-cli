@@ -24,3 +24,30 @@ func TestSHA256File(t *testing.T) {
 		t.Fatal("expected an error hashing a missing file")
 	}
 }
+
+func TestFreeDiskBytes(t *testing.T) {
+	free, err := FreeDiskBytes(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if free == 0 {
+		t.Fatal("expected a non-zero amount of free space on the temp volume")
+	}
+}
+
+func TestDirSize(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a"), []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sub := filepath.Join(dir, "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sub, "b"), []byte("world!"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := DirSize(dir); got != 11 {
+		t.Fatalf("DirSize = %d, want 11", got)
+	}
+}

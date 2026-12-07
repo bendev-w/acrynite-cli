@@ -263,6 +263,23 @@ func GetFileSize(path string) (int64, error) {
 	return info.Size(), nil
 }
 
+// DirSize returns the total size in bytes of the regular files under path. It ignores
+// files it cannot stat so it can be used for best-effort sizing (e.g. estimating the
+// disk a recovery will need).
+func DirSize(path string) int64 {
+	var total int64
+	_ = filepath.Walk(path, func(_ string, info os.FileInfo, err error) error {
+		if err != nil {
+			return nil
+		}
+		if info != nil && info.Mode().IsRegular() {
+			total += info.Size()
+		}
+		return nil
+	})
+	return total
+}
+
 // SHA256File streams a file through SHA-256 and returns the digest as lowercase hex.
 // It is used to checksum backup artifacts for integrity verification.
 func SHA256File(path string) (string, error) {

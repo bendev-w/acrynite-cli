@@ -759,6 +759,9 @@ var recoveryPointsListCmd = &cobra.Command{Use: "list", Short: "List known physi
 var restoreBackupID, restoreDatabase, restoreTarget, restoreTargetTime, restoreTargetDatabase, restoreContainerName, restorePublishPort string
 var restoreLatest bool
 var restoreSkipVerify bool
+var restoreForce bool
+var restoreKeepOnFailure bool
+var restoreReportFile string
 var restoreCmd = &cobra.Command{Use: "restore", Short: "Plan and run safe PostgreSQL restores"}
 var restorePlanCmd = &cobra.Command{Use: "plan", Short: "Preview a restore plan", RunE: runRestorePlan}
 var restoreRunCmd = &cobra.Command{Use: "run", Short: "Run a logical restore or prepare a physical Docker recovery", RunE: runRestoreRun}
@@ -821,54 +824,46 @@ func postgresTargetTime(t time.Time) string {
 }
 
 func runRestorePlan(cmd *cobra.Command, _ []string) error {
-	if restoreTarget != "docker" {
-		return fmt.Errorf("physical restore requires --target docker")
-	}
-	if restoreLatest && restoreTargetTime != "" {
-		return fmt.Errorf("--latest and --target-time are mutually exclusive")
-	}
-	if restoreTargetTime != "" {
-		if _, err := parseTargetTime(restoreTargetTime, time.Now()); err != nil {
-			return err
-		}
-	}
 	m, err := selectRestoreBackup()
 	if err != nil {
-		return err
-	}
-	if err := gateRestoreVerify(cmd, m); err != nil {
 		return err
 	}
 	if m.Type != catalog.TypePhysical {
 		return fmt.Errorf("backup %q is logical; use restore run --backup-id %s --target-database <name>", m.ID, m.ID)
 	}
-	fmt.Fprintf(cmd.OutOrStdout(), "Restore plan\nBackup: %s\nSource database: %s\nTarget: Docker\nBase backup: %s\n", m.ID, m.Database, displayStorage(m.Storage))
-	if restoreTargetTime != "" {
-		fmt.Fprintf(cmd.OutOrStdout(), "Requested recovery time: %s\n", restoreTargetTime)
-	} else {
-		fmt.Fprintln(cmd.OutOrStdout(), "Requested recovery time: latest available WAL")
+	plan, err := buildRecoveryPlan(cmd, m)
+	if plan != nil && plan.cleanup != nil {
+		defer plan.cleanup()
 	}
-	if m.WALStorage == nil {
-		if restoreTargetTime != "" {
-			return fmt.Errorf("backup %q has no recorded WAL destination; --target-time is unavailable", m.ID)
+	if err != nil {
+		return err
+	}
+	out := cmd.OutOrStdout()
+	fmt.Fprintf(out, "Recovery plan for backup %s (%s)\n", m.ID, displayStorage(m.Storage))
+	fmt.Fprintf(out, "Recovery target: %s\n", plan.targetDescription())
+	if !plan.window.lower.IsZero() {
+		upper := "latest archived WAL"
+		if !plan.window.upper.IsZero() {
+			upper = plan.window.upper.Format(time.RFC3339)
 		}
-		fmt.Fprintln(cmd.OutOrStdout(), "WAL destination: none (base backup state only, no point-in-time recovery)")
-	} else {
-		fmt.Fprintf(cmd.OutOrStdout(), "WAL destination: %s\n", displayStorage(*m.WALStorage))
+		fmt.Fprintf(out, "Recovery window: %s .. %s\n", plan.window.lower.Format(time.RFC3339), upper)
 	}
-	if _, err := exec.LookPath("docker"); err != nil {
-		return fmt.Errorf("Docker is required for --target docker: %w", err)
+	fmt.Fprintln(out, plan.report.String())
+	if !plan.report.OK {
+		return fmt.Errorf("recovery preflight found problems; 'restore run' would be blocked (use --force to override)")
 	}
+	fmt.Fprintln(out, "Preflight passed. Run 'acrynite restore run ...' with the same selection to recover.")
 	return nil
 }
+
 func runRestoreRun(cmd *cobra.Command, _ []string) error {
 	// Same selection as 'restore plan', so a previewed plan runs against the same backup.
 	m, err := selectRestoreBackup()
 	if err != nil {
 		return err
 	}
-	if err := gateRestoreVerify(cmd, m); err != nil {
-		return err
+	if m.Status != catalog.StatusCompleted {
+		return fmt.Errorf("backup %q is not completed and cannot be restored", m.ID)
 	}
 	if restoreBackupID == "" {
 		reason := "the newest completed physical backup"
@@ -877,14 +872,12 @@ func runRestoreRun(cmd *cobra.Command, _ []string) error {
 		}
 		fmt.Fprintf(cmd.OutOrStdout(), "Selected backup %s (completed %s): %s\n", m.ID, m.CompletedAt.Format(time.RFC3339), reason)
 	}
-	if m.Status != catalog.StatusCompleted {
-		return fmt.Errorf("backup %q is not completed", m.ID)
-	}
 	if m.Type == catalog.TypeLogical {
 		return runLogicalRestore(cmd, m)
 	}
 	return runPhysicalRestore(cmd, m)
 }
+
 func runLogicalRestore(cmd *cobra.Command, m *catalog.Manifest) error {
 	if restoreTargetDatabase == "" {
 		return fmt.Errorf("logical restore requires --target-database")
@@ -892,6 +885,10 @@ func runLogicalRestore(cmd *cobra.Command, m *catalog.Manifest) error {
 	if restoreTargetDatabase == m.Database {
 		return fmt.Errorf("refusing to restore a logical backup into its source database without an explicit destructive workflow")
 	}
+	if err := gateRestoreVerify(cmd, m); err != nil {
+		return err
+	}
+	startedAt := time.Now()
 	file, cleanup, err := materializeArtifact(m)
 	if err != nil {
 		return err
@@ -901,112 +898,604 @@ func runLogicalRestore(cmd *cobra.Command, m *catalog.Manifest) error {
 		return err
 	}
 	fmt.Fprintf(cmd.OutOrStdout(), "Logical backup %s restored into %s\n", m.ID, restoreTargetDatabase)
-	return nil
+	report := newRecoveryReport(m, startedAt)
+	report.Target.Mode = "logical"
+	report.Verification.Note = "logical dump restored into " + restoreTargetDatabase
+	report.OK = true
+	report.finalize(startedAt)
+	return emitRecoveryReport(cmd, report)
 }
+
 func runPhysicalRestore(cmd *cobra.Command, m *catalog.Manifest) error {
-	if restoreTarget != "docker" {
-		return fmt.Errorf("physical restore requires --target docker")
-	}
-	if restoreLatest && restoreTargetTime != "" {
-		return fmt.Errorf("--latest and --target-time are mutually exclusive")
-	}
-	hasWAL := m.WALStorage != nil
-	if !hasWAL && restoreTargetTime != "" {
-		return fmt.Errorf("physical backup %q has no WAL destination; point-in-time recovery (--target-time) is unavailable, restore without it to recover the base backup state", m.ID)
-	}
-	if _, err := exec.LookPath("docker"); err != nil {
-		return fmt.Errorf("Docker is required: %w", err)
-	}
-	var recoveryTarget string
-	if restoreTargetTime != "" {
-		target, err := parseTargetTime(restoreTargetTime, time.Now())
-		if err != nil {
-			return err
-		}
-		recoveryTarget = postgresTargetTime(target)
-		if target.Before(m.CompletedAt) {
-			return fmt.Errorf("requested recovery time predates the selected base backup (%s)", m.CompletedAt.Format(time.RFC3339))
-		}
-	}
-	archive, cleanup, err := materializeArtifact(m)
+	startedAt := time.Now()
+	plan, err := buildRecoveryPlan(cmd, m)
 	if err != nil {
+		if plan != nil && plan.cleanup != nil {
+			plan.cleanup()
+		}
 		return err
 	}
-	defer cleanup()
-	recoveryRoot, err := os.MkdirTemp("", "acrynite-recovery-"+m.ID+"-")
-	if err != nil {
+	out := cmd.OutOrStdout()
+	fmt.Fprintln(out, plan.report.String())
+	if !plan.report.OK {
+		if !restoreForce {
+			plan.cleanup()
+			return fmt.Errorf("recovery preflight failed; fix the problems above or re-run with --force")
+		}
+		fmt.Fprintln(out, "Proceeding despite preflight failures (--force).")
+	}
+
+	if err := configureRecovery(plan.dataDir, plan.recoveryTarget, plan.hasWAL); err != nil {
+		plan.cleanup()
 		return err
 	}
-	dataDir := filepath.Join(recoveryRoot, "data")
-	if err := extractBaseBackup(archive, dataDir); err != nil {
-		_ = os.RemoveAll(recoveryRoot)
-		return err
-	}
-	// Validate everything recovery depends on before Docker is involved.
-	var walDir string
-	if hasWAL {
-		if walDir, err = prepareWALArchive(*m.WALStorage, recoveryRoot); err != nil {
-			_ = os.RemoveAll(recoveryRoot)
-			return err
-		}
-		warning, err := validateWALArchive(dataDir, walDir, restoreTargetTime != "")
-		if err != nil {
-			_ = os.RemoveAll(recoveryRoot)
-			return fmt.Errorf("WAL destination %s: %w", displayStorage(*m.WALStorage), err)
-		}
-		if warning != "" {
-			fmt.Fprintln(cmd.OutOrStdout(), "Warning: "+warning)
-		}
-		if restoreTargetTime != "" {
-			fmt.Fprintf(cmd.OutOrStdout(), "Point-in-time recovery to %s using WAL from %s.\n", restoreTargetTime, displayStorage(*m.WALStorage))
-		} else {
-			fmt.Fprintf(cmd.OutOrStdout(), "Recovering to the end of the WAL archive at %s.\n", displayStorage(*m.WALStorage))
-		}
-	} else {
-		if err := validateBundledWAL(dataDir); err != nil {
-			_ = os.RemoveAll(recoveryRoot)
-			return err
-		}
-		fmt.Fprintln(cmd.OutOrStdout(), "No WAL destination recorded: restoring the base backup state only (no point-in-time recovery).")
-	}
-	if err := configureRecovery(dataDir, recoveryTarget, hasWAL); err != nil {
-		_ = os.RemoveAll(recoveryRoot)
-		return err
-	}
+
 	container := restoreContainerName
 	if container == "" {
 		container = "acrynite-" + strings.ReplaceAll(m.ID, "_", "-")
 	}
 	if err := removeStaleContainer(container); err != nil {
-		_ = os.RemoveAll(recoveryRoot)
+		plan.cleanup()
 		return err
 	}
+
 	pgData := pgDataPath(m.PostgresVersion)
-	args := []string{"run", "-d", "--name", container, "--label", recoveryLabel + "=" + m.ID, "-e", "PGDATA=" + pgData, "-v", dataDir + ":" + pgData}
-	if hasWAL {
-		args = append(args, "-v", walDir+":"+walArchiveMount+":ro")
+	args := []string{"run", "-d", "--name", container, "--label", recoveryLabel + "=" + m.ID, "-e", "PGDATA=" + pgData, "-v", plan.dataDir + ":" + pgData}
+	if plan.hasWAL {
+		args = append(args, "-v", plan.walDir+":"+walArchiveMount+":ro")
 	}
-	if err := prepareRecoveryOwnership(dataDir, &args); err != nil {
-		_ = os.RemoveAll(recoveryRoot)
+	if err := prepareRecoveryOwnership(plan.dataDir, &args); err != nil {
+		plan.cleanup()
 		return err
 	}
 	if restorePublishPort != "" {
 		port, err := strconv.Atoi(restorePublishPort)
 		if err != nil || port < 1 || port > 65535 {
-			_ = os.RemoveAll(recoveryRoot)
+			plan.cleanup()
 			return fmt.Errorf("--publish-port must be between 1 and 65535")
 		}
 		args = append(args, "-p", "127.0.0.1:"+restorePublishPort+":5432")
 	}
 	args = append(args, postgresImage(m.PostgresVersion))
-	output, err := exec.Command("docker", args...).CombinedOutput()
+
+	if output, err := exec.Command("docker", args...).CombinedOutput(); err != nil {
+		return failRecovery(cmd, plan, container, fmt.Errorf("start recovery container: %w: %s", err, strings.TrimSpace(string(output))))
+	}
+
+	pitr := plan.recoveryTarget != ""
+	verification, err := verifyRecovery(container, pitr, plan.hasWAL)
+	report := newRecoveryReport(m, startedAt)
+	plan.fillReport(report)
+	report.Container = container
+	report.DataDir = plan.recoveryRoot
+	report.Verification = verification
 	if err != nil {
-		return fmt.Errorf("start recovery container: %w: %s\nRecovery data kept at: %s", err, strings.TrimSpace(string(output)), recoveryRoot)
+		report.Verification.Note = err.Error()
+		report.finalize(startedAt)
+		_ = emitRecoveryReport(cmd, report)
+		return failRecovery(cmd, plan, container, err)
 	}
-	if err := waitForContainer(container); err != nil {
-		return fmt.Errorf("%w\nRecovery data kept at: %s", err, recoveryRoot)
+	// Success is only declared once PostgreSQL is ready, has left recovery, and (for a
+	// point-in-time recovery) actually reached the requested target.
+	report.OK = verification.Ready && verification.OutOfRecovery && (!pitr || verification.ReachedTarget)
+	report.finalize(startedAt)
+	if err := emitRecoveryReport(cmd, report); err != nil {
+		return failRecovery(cmd, plan, container, err)
 	}
-	fmt.Fprintf(cmd.OutOrStdout(), "Started isolated recovery container %q from %s. Recovery data: %s\n", container, m.ID, recoveryRoot)
+	if !report.OK {
+		return failRecovery(cmd, plan, container, fmt.Errorf("recovery did not reach the requested state: %s", verification.Note))
+	}
+	fmt.Fprintf(out, "Recovery container %q is ready. Recovery data: %s\n", container, plan.recoveryRoot)
+	return nil
+}
+
+// recoveryPlan holds the staged, validated inputs for a physical recovery: everything
+// 'restore plan' inspects and 'restore run' then acts on without re-extracting.
+type recoveryPlan struct {
+	manifest       *catalog.Manifest
+	recoveryRoot   string
+	dataDir        string
+	walDir         string
+	hasWAL         bool
+	recoveryTarget string // postgres recovery_target_time value; "" = latest / base-only
+	startSegment   string
+	timelines      []string
+	window         struct{ lower, upper time.Time }
+	report         *preflightReport
+	cleanup        func()
+}
+
+func (p *recoveryPlan) targetDescription() string {
+	switch {
+	case !p.hasWAL:
+		return "base backup state only (no WAL, no point-in-time recovery)"
+	case p.recoveryTarget != "":
+		return "point-in-time: " + restoreTargetTime
+	default:
+		return "latest available WAL"
+	}
+}
+
+// preflightReport collects the recovery preflight checks as ok/fail lines.
+type preflightReport struct {
+	Checks []verifyCheck `json:"checks"`
+	OK     bool          `json:"ok"`
+}
+
+func (r *preflightReport) add(name string, ok bool, detail string) {
+	if !ok {
+		r.OK = false
+	}
+	r.Checks = append(r.Checks, verifyCheck{Name: name, OK: ok, Detail: detail})
+}
+
+func (r *preflightReport) String() string {
+	var b strings.Builder
+	status := "PASSED"
+	if !r.OK {
+		status = "FAILED"
+	}
+	fmt.Fprintf(&b, "Recovery preflight — %s\n", status)
+	for _, c := range r.Checks {
+		mark := "ok  "
+		if !c.OK {
+			mark = "FAIL"
+		}
+		fmt.Fprintf(&b, "  [%s] %s", mark, c.Name)
+		if c.Detail != "" {
+			fmt.Fprintf(&b, ": %s", c.Detail)
+		}
+		b.WriteByte('\n')
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+// buildRecoveryPlan runs the full recovery preflight for a physical backup: it stages
+// the base backup and WAL archive and validates availability, integrity, storage,
+// PostgreSQL compatibility, WAL continuity, timeline history, the recovery target and
+// destination disk space. It returns the plan (always, so the caller can clean up) and
+// a non-nil error only for usage mistakes; check failures live in plan.report.
+func buildRecoveryPlan(cmd *cobra.Command, m *catalog.Manifest) (*recoveryPlan, error) {
+	if restoreTarget != "docker" {
+		return nil, fmt.Errorf("physical restore requires --target docker")
+	}
+	if restoreLatest && restoreTargetTime != "" {
+		return nil, fmt.Errorf("--latest and --target-time are mutually exclusive")
+	}
+	hasWAL := m.WALStorage != nil
+	if !hasWAL && restoreTargetTime != "" {
+		return nil, fmt.Errorf("physical backup %q has no WAL destination; point-in-time recovery (--target-time) is unavailable, restore without it to recover the base backup state", m.ID)
+	}
+
+	plan := &recoveryPlan{manifest: m, hasWAL: hasWAL, report: &preflightReport{OK: true}, cleanup: func() {}}
+	r := plan.report
+	plan.window.lower = m.CompletedAt
+
+	r.add("backup availability", true, fmt.Sprintf("%s, status %s", m.ID, m.Status))
+
+	if restoreSkipVerify {
+		r.add("backup integrity", true, "skipped (--skip-verify)")
+	} else {
+		vr := verifyBackup(m, verifyOptions{wal: false})
+		r.add("backup integrity", vr.OK, integritySummary(vr))
+	}
+
+	if _, err := exec.LookPath("docker"); err != nil {
+		r.add("docker available", false, err.Error())
+	} else {
+		r.add("docker available", true, "")
+	}
+
+	// Stage the artifact and extract it: this exercises storage connectivity.
+	archive, artifactCleanup, err := materializeArtifact(m)
+	if err != nil {
+		r.add("storage connectivity", false, err.Error())
+		return plan, nil
+	}
+	defer artifactCleanup() // the downloaded artifact is only needed until extraction
+	recoveryRoot, err := os.MkdirTemp("", "acrynite-recovery-"+m.ID+"-")
+	if err != nil {
+		return plan, err
+	}
+	plan.recoveryRoot = recoveryRoot
+	plan.cleanup = func() { _ = os.RemoveAll(recoveryRoot) }
+	plan.dataDir = filepath.Join(recoveryRoot, "data")
+	if err := extractBaseBackup(archive, plan.dataDir); err != nil {
+		r.add("storage connectivity", false, err.Error())
+		return plan, nil
+	}
+	r.add("storage connectivity", true, displayStorage(m.Storage))
+
+	checkPostgresCompatibility(r, plan.dataDir, m)
+
+	if hasWAL {
+		walDir, err := prepareWALArchive(*m.WALStorage, recoveryRoot)
+		if err != nil {
+			r.add("WAL availability", false, err.Error())
+		} else {
+			plan.walDir = walDir
+			checkWALPreflight(r, plan)
+		}
+	} else {
+		if err := validateBundledWAL(plan.dataDir); err != nil {
+			r.add("WAL availability", false, err.Error())
+		} else {
+			r.add("WAL availability", true, "base backup bundles the WAL needed to reach consistency (base-only)")
+		}
+	}
+
+	checkRecoveryTarget(r, plan, m)
+	checkDiskSpace(r, plan, m)
+	return plan, nil
+}
+
+// checkPostgresCompatibility confirms the extracted data directory's catalog version
+// matches the manifest and is a version Acrynite's recovery mechanism supports.
+func checkPostgresCompatibility(r *preflightReport, dataDir string, m *catalog.Manifest) {
+	raw, err := os.ReadFile(filepath.Join(dataDir, "PG_VERSION"))
+	if err != nil {
+		r.add("PostgreSQL compatibility", false, "cannot read PG_VERSION from the base backup: "+err.Error())
+		return
+	}
+	dataMajor, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil {
+		r.add("PostgreSQL compatibility", false, "unreadable PG_VERSION: "+strings.TrimSpace(string(raw)))
+		return
+	}
+	if dataMajor < 12 {
+		r.add("PostgreSQL compatibility", false, fmt.Sprintf("PostgreSQL %d is not supported (recovery needs 12 or newer)", dataMajor))
+		return
+	}
+	if mj := postgresMajor(m.PostgresVersion); mj != 0 && mj != dataMajor {
+		r.add("PostgreSQL compatibility", false, fmt.Sprintf("data directory is PostgreSQL %d but the manifest records %d", dataMajor, mj))
+		return
+	}
+	r.add("PostgreSQL compatibility", true, fmt.Sprintf("PostgreSQL %d; recovery image postgres:%d", dataMajor, dataMajor))
+}
+
+// checkWALPreflight validates WAL availability, continuity and timeline history.
+func checkWALPreflight(r *preflightReport, plan *recoveryPlan) {
+	present := listWALSegments(plan.walDir)
+	if len(present) == 0 {
+		r.add("WAL availability", false, "no archived WAL segments found")
+		return
+	}
+	r.add("WAL availability", true, fmt.Sprintf("%d segment(s) at %s", len(present), displayStorage(*plan.manifest.WALStorage)))
+
+	start, err := backupStartSegment(plan.dataDir)
+	if err != nil {
+		r.add("WAL continuity", false, err.Error())
+	} else {
+		plan.startSegment = start
+		missing, cerr := wal.ValidateContinuity(present, start, "")
+		switch {
+		case cerr != nil:
+			r.add("WAL continuity", false, cerr.Error())
+		case len(missing) > 0:
+			r.add("WAL continuity", false, fmt.Sprintf("missing %d segment(s): %s", len(missing), summarizeSegments(missing)))
+		default:
+			r.add("WAL continuity", true, fmt.Sprintf("no gaps from %s to the end of the archive", start))
+		}
+	}
+
+	for _, t := range wal.TimelinesPresent(present) {
+		plan.timelines = append(plan.timelines, fmt.Sprintf("%d", t))
+	}
+	var missingHist []string
+	for _, h := range wal.RequiredHistoryFiles(present) {
+		if _, err := os.Stat(filepath.Join(plan.walDir, h)); err != nil {
+			missingHist = append(missingHist, h)
+		}
+	}
+	if len(missingHist) > 0 {
+		r.add("timeline history", false, "missing history file(s): "+strings.Join(missingHist, ", "))
+	} else if len(plan.timelines) > 1 {
+		r.add("timeline history", true, "all required .history files present (timelines "+strings.Join(plan.timelines, ", ")+")")
+	} else {
+		r.add("timeline history", true, "single timeline; no history files required")
+	}
+}
+
+// checkRecoveryTarget validates the requested recovery point against the window.
+func checkRecoveryTarget(r *preflightReport, plan *recoveryPlan, m *catalog.Manifest) {
+	if plan.hasWAL && plan.walDir != "" {
+		plan.window.upper = latestWALMtime(plan.walDir)
+	}
+	if restoreTargetTime == "" {
+		if plan.hasWAL {
+			r.add("recovery target", true, "latest available WAL")
+		} else {
+			r.add("recovery target", true, "base backup state only")
+		}
+		return
+	}
+	target, err := parseTargetTime(restoreTargetTime, time.Now())
+	if err != nil {
+		r.add("recovery target", false, err.Error())
+		return
+	}
+	plan.recoveryTarget = postgresTargetTime(target)
+	if target.Before(m.CompletedAt) {
+		r.add("recovery target", false, fmt.Sprintf("predates the base backup (%s)", m.CompletedAt.Format(time.RFC3339)))
+		return
+	}
+	if !plan.window.upper.IsZero() && target.After(plan.window.upper) {
+		r.add("recovery target", true, fmt.Sprintf("warning: %s is after the latest archived WAL (~%s); it may not be reachable until more WAL is archived", restoreTargetTime, plan.window.upper.Format(time.RFC3339)))
+		return
+	}
+	r.add("recovery target", true, restoreTargetTime+" is within the recovery window")
+}
+
+// checkDiskSpace reports whether the destination volume has room for the recovery.
+func checkDiskSpace(r *preflightReport, plan *recoveryPlan, m *catalog.Manifest) {
+	// A compressed base backup expands on extraction; estimate conservatively.
+	needed := m.SizeBytes * 4
+	if plan.walDir != "" {
+		needed += utils.DirSize(plan.walDir)
+	}
+	free, err := utils.FreeDiskBytes(os.TempDir())
+	if err != nil {
+		r.add("disk space", true, "could not determine free space: "+err.Error())
+		return
+	}
+	detail := fmt.Sprintf("%.1f GB free, ~%.1f GB estimated", float64(free)/1e9, float64(needed)/1e9)
+	if needed > 0 && free < uint64(needed) {
+		r.add("disk space", false, "insufficient: "+detail)
+		return
+	}
+	r.add("disk space", true, detail)
+}
+
+// listWALSegments returns the WAL segment file names (not .history files) in dir.
+func listWALSegments(dir string) []string {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, e := range entries {
+		if !e.IsDir() && walSegmentName.MatchString(e.Name()) {
+			out = append(out, e.Name())
+		}
+	}
+	return out
+}
+
+// latestWALMtime returns the newest modification time among the WAL segments in dir, as
+// a best-effort upper bound on the recovery window.
+func latestWALMtime(dir string) time.Time {
+	var latest time.Time
+	for _, name := range listWALSegments(dir) {
+		if info, err := os.Stat(filepath.Join(dir, name)); err == nil && info.ModTime().After(latest) {
+			latest = info.ModTime()
+		}
+	}
+	return latest
+}
+
+// integritySummary condenses a verifyReport into one line for the preflight.
+func integritySummary(vr *verifyReport) string {
+	if vr.OK {
+		return "checksum, completeness and metadata verified"
+	}
+	for _, c := range vr.Checks {
+		if !c.OK {
+			return c.Name + ": " + c.Detail
+		}
+	}
+	return "verification failed"
+}
+
+// recoveryVerification records what verifyRecovery observed about the recovered server.
+type recoveryVerification struct {
+	Ready         bool   `json:"ready"`
+	OutOfRecovery bool   `json:"out_of_recovery"`
+	ReachedTarget bool   `json:"reached_target"`
+	LastReplayLSN string `json:"last_replay_lsn,omitempty"`
+	FinalTimeline string `json:"final_timeline,omitempty"`
+	Note          string `json:"note,omitempty"`
+}
+
+// verifyRecovery waits for the recovery container's PostgreSQL to accept connections,
+// then confirms it has left recovery and (for PITR) reached the requested target.
+func verifyRecovery(container string, pitr, _ bool) (recoveryVerification, error) {
+	deadline := time.Now().Add(90 * time.Second)
+	for {
+		out, _ := exec.Command("docker", "inspect", "-f", "{{.State.Running}}", container).Output()
+		if strings.TrimSpace(string(out)) != "true" {
+			logs, _ := exec.Command("docker", "logs", "--tail", "30", container).CombinedOutput()
+			return recoveryVerification{}, fmt.Errorf("recovery container %q exited during startup:\n%s%s", container, strings.TrimSpace(string(logs)), recoveryFailureHint(string(logs)))
+		}
+		if res, err := dockerExecPSQL(container, "SELECT 1"); err == nil && res == "1" {
+			break
+		}
+		if time.Now().After(deadline) {
+			logs, _ := exec.Command("docker", "logs", "--tail", "30", container).CombinedOutput()
+			return recoveryVerification{}, fmt.Errorf("timed out waiting for recovered PostgreSQL to accept connections in %q:\n%s", container, strings.TrimSpace(string(logs)))
+		}
+		time.Sleep(2 * time.Second)
+	}
+
+	v := recoveryVerification{Ready: true}
+	if s, err := dockerExecPSQL(container, "SELECT pg_is_in_recovery()"); err == nil {
+		v.OutOfRecovery = s == "f"
+	}
+	if s, err := dockerExecPSQL(container, "SELECT pg_last_wal_replay_lsn()"); err == nil {
+		v.LastReplayLSN = s
+	}
+	if s, err := dockerExecPSQL(container, "SELECT timeline_id FROM pg_control_checkpoint()"); err == nil {
+		v.FinalTimeline = s
+	}
+	logs, _ := exec.Command("docker", "logs", container).CombinedOutput()
+	v.ReachedTarget, v.Note = interpretRecoveryState(string(logs), !v.OutOfRecovery, pitr)
+	return v, nil
+}
+
+// interpretRecoveryState decides, from the container log and recovery state, whether the
+// requested recovery target was reached. It is pure so it can be unit-tested.
+func interpretRecoveryState(logs string, inRecovery, pitr bool) (bool, string) {
+	if strings.Contains(logs, "recovery ended before configured recovery target was reached") {
+		return false, "the WAL archive ends before the requested target; recovery could not reach it"
+	}
+	if inRecovery {
+		return false, "PostgreSQL is still in recovery; the target was not reached"
+	}
+	if pitr {
+		if strings.Contains(logs, "recovery stopping") || strings.Contains(logs, "archive recovery complete") {
+			return true, "reached the requested recovery target and promoted"
+		}
+		return true, "recovery completed and the server was promoted"
+	}
+	return true, "crash recovery reached a consistent state"
+}
+
+// dockerExecPSQL runs a single SQL statement inside the recovery container and returns
+// the trimmed, tuples-only result.
+func dockerExecPSQL(container, sql string) (string, error) {
+	out, err := exec.Command("docker", "exec", container, "psql", "-U", "postgres", "-tAc", sql).CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+// failRecovery cleans up a failed recovery (unless --keep-on-failure) and returns cause.
+func failRecovery(cmd *cobra.Command, plan *recoveryPlan, container string, cause error) error {
+	if restoreKeepOnFailure {
+		fmt.Fprintf(cmd.ErrOrStderr(), "Recovery failed. Container %q and data %s kept for inspection (--keep-on-failure).\n", container, plan.recoveryRoot)
+		return cause
+	}
+	if container != "" {
+		_ = exec.Command("docker", "rm", "-f", container).Run()
+	}
+	if plan != nil && plan.recoveryRoot != "" {
+		_ = os.RemoveAll(plan.recoveryRoot)
+	}
+	return cause
+}
+
+// recoveryReport is the end-of-recovery summary, printed and optionally written as JSON.
+type recoveryReport struct {
+	Backup struct {
+		ID                string `json:"id"`
+		Type              string `json:"type"`
+		Database          string `json:"database"`
+		PostgresVersion   string `json:"postgres_version,omitempty"`
+		SizeBytes         int64  `json:"size_bytes,omitempty"`
+		Checksum          string `json:"checksum,omitempty"`
+		ClusterIdentifier string `json:"cluster_identifier,omitempty"`
+		Storage           string `json:"storage,omitempty"`
+	} `json:"backup"`
+	Target struct {
+		Mode        string `json:"mode"`
+		Requested   string `json:"requested,omitempty"`
+		WindowLower string `json:"window_lower,omitempty"`
+		WindowUpper string `json:"window_upper,omitempty"`
+	} `json:"target"`
+	WAL struct {
+		Destination  string   `json:"destination,omitempty"`
+		StartSegment string   `json:"start_segment,omitempty"`
+		Timelines    []string `json:"timelines,omitempty"`
+	} `json:"wal"`
+	Execution struct {
+		StartedAt       string  `json:"started_at"`
+		DurationSeconds float64 `json:"duration_seconds"`
+	} `json:"execution"`
+	Verification recoveryVerification `json:"verification"`
+	Container    string               `json:"container,omitempty"`
+	DataDir      string               `json:"data_dir,omitempty"`
+	OK           bool                 `json:"ok"`
+}
+
+func newRecoveryReport(m *catalog.Manifest, startedAt time.Time) *recoveryReport {
+	r := &recoveryReport{}
+	r.Backup.ID = m.ID
+	r.Backup.Type = m.Type
+	r.Backup.Database = m.Database
+	r.Backup.PostgresVersion = m.PostgresVersion
+	r.Backup.SizeBytes = m.SizeBytes
+	r.Backup.Checksum = m.Checksum
+	r.Backup.ClusterIdentifier = m.ClusterIdentifier
+	r.Backup.Storage = displayStorage(m.Storage)
+	r.Execution.StartedAt = startedAt.UTC().Format(time.RFC3339)
+	return r
+}
+
+// fillReport copies the plan's recovery target and WAL details into a report.
+func (p *recoveryPlan) fillReport(r *recoveryReport) {
+	switch {
+	case !p.hasWAL:
+		r.Target.Mode = "base-only"
+	case p.recoveryTarget != "":
+		r.Target.Mode = "timestamp"
+		r.Target.Requested = restoreTargetTime
+	default:
+		r.Target.Mode = "latest"
+	}
+	if !p.window.lower.IsZero() {
+		r.Target.WindowLower = p.window.lower.Format(time.RFC3339)
+	}
+	if !p.window.upper.IsZero() {
+		r.Target.WindowUpper = p.window.upper.Format(time.RFC3339)
+	}
+	if p.manifest.WALStorage != nil {
+		r.WAL.Destination = displayStorage(*p.manifest.WALStorage)
+	}
+	r.WAL.StartSegment = p.startSegment
+	r.WAL.Timelines = p.timelines
+}
+
+func (r *recoveryReport) finalize(startedAt time.Time) {
+	r.Execution.DurationSeconds = time.Since(startedAt).Seconds()
+}
+
+// emitRecoveryReport prints a recovery report and, when --report-file is set, also
+// writes it as JSON.
+func emitRecoveryReport(cmd *cobra.Command, r *recoveryReport) error {
+	out := cmd.OutOrStdout()
+	status := "SUCCEEDED"
+	if !r.OK {
+		status = "FAILED"
+	}
+	fmt.Fprintf(out, "\nRecovery report — %s\n", status)
+	fmt.Fprintf(out, "  Backup:        %s (%s, %s)\n", r.Backup.ID, r.Backup.Type, r.Backup.Database)
+	if r.Backup.PostgresVersion != "" {
+		fmt.Fprintf(out, "  PG version:    %s\n", r.Backup.PostgresVersion)
+	}
+	fmt.Fprintf(out, "  Target:        %s", r.Target.Mode)
+	if r.Target.Requested != "" {
+		fmt.Fprintf(out, " (%s)", r.Target.Requested)
+	}
+	fmt.Fprintln(out)
+	if r.WAL.Destination != "" {
+		fmt.Fprintf(out, "  WAL:           %s", r.WAL.Destination)
+		if r.WAL.StartSegment != "" {
+			fmt.Fprintf(out, ", from %s", r.WAL.StartSegment)
+		}
+		if len(r.WAL.Timelines) > 0 {
+			fmt.Fprintf(out, ", timelines %s", strings.Join(r.WAL.Timelines, ","))
+		}
+		fmt.Fprintln(out)
+	}
+	if r.Verification.LastReplayLSN != "" {
+		fmt.Fprintf(out, "  Replayed to:   LSN %s (timeline %s)\n", r.Verification.LastReplayLSN, r.Verification.FinalTimeline)
+	}
+	fmt.Fprintf(out, "  Verification:  ready=%t out-of-recovery=%t reached-target=%t\n", r.Verification.Ready, r.Verification.OutOfRecovery, r.Verification.ReachedTarget)
+	if r.Verification.Note != "" {
+		fmt.Fprintf(out, "                 %s\n", r.Verification.Note)
+	}
+	fmt.Fprintf(out, "  Duration:      %.1fs\n", r.Execution.DurationSeconds)
+
+	if restoreReportFile != "" {
+		data, err := json.MarshalIndent(r, "", "  ")
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(restoreReportFile, data, 0o644); err != nil {
+			return fmt.Errorf("write recovery report: %w", err)
+		}
+		fmt.Fprintf(out, "  Report:        %s\n", restoreReportFile)
+	}
 	return nil
 }
 
@@ -1034,19 +1523,6 @@ func prepareRecoveryOwnership(dataDir string, args *[]string) error {
 	// Insert --user right after "run" so it precedes the image name.
 	a := *args
 	*args = append([]string{a[0], "--user", fmt.Sprintf("%d:%d", uid, gid)}, a[1:]...)
-	return nil
-}
-
-// waitForContainer fails if the recovery container exits shortly after start.
-func waitForContainer(container string) error {
-	for i := 0; i < 5; i++ {
-		time.Sleep(time.Second)
-		out, err := exec.Command("docker", "inspect", "-f", "{{.State.Running}}", container).Output()
-		if err != nil || strings.TrimSpace(string(out)) != "true" {
-			logs, _ := exec.Command("docker", "logs", "--tail", "20", container).CombinedOutput()
-			return fmt.Errorf("recovery container %q exited during startup:\n%s%s", container, strings.TrimSpace(string(logs)), recoveryFailureHint(string(logs)))
-		}
-	}
 	return nil
 }
 
@@ -1224,6 +1700,8 @@ func configureRecovery(dataDir, targetTime string, hasWAL bool) error {
 	if hasWAL {
 		config += "restore_command = 'test -f " + walArchiveMount + "/%f && cp " + walArchiveMount + "/%f %p'\n"
 		config += "recovery_target_action = 'promote'\n"
+		// Follow the newest timeline so recovery works across a promotion in the source's history.
+		config += "recovery_target_timeline = 'latest'\n"
 		if targetTime != "" {
 			config += "recovery_target_time = '" + strings.ReplaceAll(targetTime, "'", "''") + "'\n"
 		}
@@ -1494,9 +1972,12 @@ func init() {
 		v.Flags().BoolVar(&restoreLatest, "latest", false, "Recover latest verified state")
 		v.Flags().BoolVar(&restoreSkipVerify, "skip-verify", false, "Skip pre-restore integrity and metadata verification")
 	}
+	restoreRunCmd.Flags().BoolVar(&restoreForce, "force", false, "Proceed even if preflight checks fail")
+	restoreRunCmd.Flags().BoolVar(&restoreKeepOnFailure, "keep-on-failure", false, "Keep the container and recovery data if recovery fails")
 	restoreRunCmd.Flags().StringVar(&restoreTargetDatabase, "target-database", "", "Registered logical-restore target database")
 	restoreRunCmd.Flags().StringVar(&restoreContainerName, "container-name", "", "Recovery container name")
 	restoreRunCmd.Flags().StringVar(&restorePublishPort, "publish-port", "", "Local PostgreSQL port")
+	restoreRunCmd.Flags().StringVar(&restoreReportFile, "report-file", "", "Also write the recovery report to this path as JSON")
 }
 
 func storageLocation(name string) (*location.Config, catalog.StorageLocator, error) {

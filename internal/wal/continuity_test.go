@@ -46,6 +46,28 @@ func TestSegmentFromLSN(t *testing.T) {
 	}
 }
 
+func TestTimelineHelpers(t *testing.T) {
+	if tli, ok := Timeline("000000030000000000000005"); !ok || tli != 3 {
+		t.Fatalf("Timeline = %d, %t; want 3, true", tli, ok)
+	}
+	if _, ok := Timeline("00000003.history"); ok {
+		t.Fatal("a history file is not a segment")
+	}
+
+	got := TimelinesPresent([]string{"000000010000000000000004", "000000030000000000000005", "000000010000000000000006", "00000003.history"})
+	if len(got) != 2 || got[0] != 1 || got[1] != 3 {
+		t.Fatalf("TimelinesPresent = %v, want [1 3]", got)
+	}
+
+	hist := RequiredHistoryFiles([]string{"000000010000000000000004", "000000030000000000000005"})
+	if len(hist) != 1 || hist[0] != "00000003.history" {
+		t.Fatalf("RequiredHistoryFiles = %v, want [00000003.history]", hist)
+	}
+	if h := RequiredHistoryFiles([]string{"000000010000000000000004"}); len(h) != 0 {
+		t.Fatalf("timeline 1 needs no history files, got %v", h)
+	}
+}
+
 func TestValidateContinuity(t *testing.T) {
 	start := "000000010000000000000004"
 
